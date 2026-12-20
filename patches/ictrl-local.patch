@@ -809,7 +809,7 @@ index e78aa6f638aa2533a79614ff21acc4d92708fb3b..54f1c1055758286adfb35c1a8e20282f
      /// Full, unredacted dump — used by the authenticated in-app "Copy Logs" action.
      func dump() -> String {
 diff --git a/iCTRLUITests/iCTRLUITests.swift b/iCTRLUITests/iCTRLUITests.swift
-index ee283060120036529456a08fc6581d78e4f34c19..39fa1e6a0f4e6e619d586b512c3b09a2c368fde0 100644
+index ee283060120036529456a08fc6581d78e4f34c19..23d1a75d3cf3f6a8a9b2fb1d62688785473236b2 100644
 --- a/iCTRLUITests/iCTRLUITests.swift
 +++ b/iCTRLUITests/iCTRLUITests.swift
 @@ -1,4 +1,6 @@
@@ -1187,7 +1187,7 @@ index ee283060120036529456a08fc6581d78e4f34c19..39fa1e6a0f4e6e619d586b512c3b09a2
          case UNNotificationDismissActionIdentifier:
              Self.logBuffer.append("❌ \(kind) denied (dismiss)")
              authCompletion?(false)
-@@ -1194,420 +990,309 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+@@ -1194,420 +990,322 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
          return extendedTimeoutMethods.contains(method) ? extendedRpcTimeout : rpcTimeout
      }
  
@@ -1720,9 +1720,11 @@ index ee283060120036529456a08fc6581d78e4f34c19..39fa1e6a0f4e6e619d586b512c3b09a2
 +        guard pid > 0, reported == pid || (localTest && reported == 0) else { return nil }
 +        checkpoint = "windows"
 +        let windows = app.windows
-+        guard app.state == .runningForeground, windows.count == 1 else { return nil }
++        // XCTest can expose helper windows on iPad. Anchor the test to the
++        // foreground app and its unique, hittable fixture instead of counting layers.
++        guard app.state == .runningForeground, localTest || windows.count == 1 else { return nil }
 +        checkpoint = "bounds"
-+        let window = windows.element(boundBy: 0)
++        let window: XCUIElement = localTest ? app : windows.element(boundBy: 0)
 +        let box = window.frame
 +        let native = UIScreen.main.bounds.size
 +        guard box.origin == .zero, box.width > 0, box.height > 0,
@@ -1736,8 +1738,19 @@ index ee283060120036529456a08fc6581d78e4f34c19..39fa1e6a0f4e6e619d586b512c3b09a2
 +        }
 +        checkpoint = "marker"
 +        guard fixtureVisible() else { return nil }
++        func testSurface() -> Bool {
++            guard localTest else { return windows.count == 1 }
++            guard !app.keyboards.firstMatch.exists, !app.alerts.firstMatch.exists,
++                  !app.sheets.firstMatch.exists else { return false }
++            let anchors = app.buttons.matching(identifier:"touchlab.beta")
++            guard anchors.count == 1 else { return false }
++            let button = anchors.element(boundBy:0)
++            return button.identifier == "touchlab.beta" && button.isHittable && box.contains(button.frame)
++        }
++        checkpoint = "windows"
++        guard testSurface() else { return nil }
 +        func safe() -> Bool {
-+            guard app.state == .runningForeground, windows.count == 1, window.frame == box,
++            guard app.state == .runningForeground, testSurface(), window.frame == box,
 +                  !ForegroundApp.hasSystemAlert(), !LockStateMonitor.shared().isLocked,
 +                  ForegroundApp.frontmostPID() == pid, ForegroundApp.processID(forBundleID: req.bundle) == reported, fixtureVisible(),
 +                  !failedAction.get(), now < req.expires, valid(req.owner) else { return false }
@@ -1890,7 +1903,7 @@ index ee283060120036529456a08fc6581d78e4f34c19..39fa1e6a0f4e6e619d586b512c3b09a2
      }
  
      private func wireNewServer(_ newServer: JSONRPCServer) {
-@@ -1986,24 +1671,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+@@ -1986,24 +1684,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
          center.removeDeliveredNotifications(withIdentifiers: [Self.remoteFailedNotifID])
      }
  
