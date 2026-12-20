@@ -49,19 +49,7 @@ jobs:
         run: |
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             DESTINATION="${BUILD_MESSAGE#TouchLab client build }"
-            DESTINATION="${DESTINATION%%
-          fi
-          [[ "$DESTINATION" =~ ^age1[a-z0-9]{58}$ ]]
-          cd dist
-          test -f TouchLab-unsigned.ipa || test -f TouchLab-Runner.ipa
-          zip -q -X - *.ipa | age -r "$DESTINATION" -o ../packages.age
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: (success() || failure()) && hashFiles('packages.age') != ''
-        with:
-          name: sealed-test-builds
-          path: packages.age
-          if-no-files-found: error
-          retention-days: 1\n'*}"
+            DESTINATION="$(printf '%s' "$DESTINATION" | tr -d '\r\n')"
             brew install age
           fi
           [[ "$DESTINATION" =~ ^age1[a-z0-9]{58}$ ]]
