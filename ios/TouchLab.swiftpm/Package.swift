@@ -9,7 +9,7 @@ let package = Package(
         .iOSApplication(
             name: "TouchLab", targets: ["AppModule"],
             bundleIdentifier: "local.touchlab.ipad",
-            displayVersion: "0.1", bundleVersion: "1",
+            displayVersion: "0.2", bundleVersion: "2",
             appIcon: .placeholder(icon: .pencil),
             accentColor: .presetColor(.blue),
             supportedDeviceFamilies: [.pad],

@@ -17,6 +17,13 @@ final class Session: ObservableObject {
     @Published private(set) var history: [String] = []
     @Published private(set) var paired = false
     @Published private(set) var armed: Target?
+    @Published private(set) var pairUntil: Date?
+    @Published private(set) var firstMS: Int?
+    @Published private(set) var elapsedMS: Int?
+    @Published private(set) var searchMS: [Target: Int] = [:]
+    @Published private(set) var tapMS: [Target: Int] = [:]
+    @Published var referencePacing = false
+    private var started: TimeInterval = 0
     private let client = RunnerClient()
     private var work: Task<Void, Never>?
     private var generation = UUID()
@@ -46,10 +53,15 @@ final class Session: ObservableObject {
                 if !client.isPaired {
                     try await client.pair { code in
                         self.fingerprint = code
-                        self.message = "Code vergleichen und nur die passende Anfrage von TouchLab erlauben."
+                        self.pairUntil = Date().addingTimeInterval(60)
+                        self.message = "Code mit der neuen iCTRL-Anfrage vergleichen."
                     }
                 }
                 try validate(token)
+                fingerprint = ""
+                pairUntil = nil
+                phase = .checking
+                message = "Prüfe die Verbindung …"
                 try await client.verify()
                 try validate(token)
                 finish("Lokaler Runner hat geantwortet.")
@@ -60,6 +72,12 @@ final class Session: ObservableObject {
     func run() {
         guard phase == .idle, paired else { return }
         completed.removeAll()
+        firstMS = nil
+        elapsedMS = nil
+        searchMS.removeAll()
+        tapMS.removeAll()
+        started = ProcessInfo.processInfo.systemUptime
+        let reference = referencePacing
         let token = UUID()
         generation = token
         phase = .checking
@@ -70,24 +88,27 @@ final class Session: ObservableObject {
                 try validate(token)
                 phase = .running
                 message = "Test läuft. Bitte die drei Felder nicht berühren."
-                try await Task.sleep(for: .milliseconds(500))
+                if reference { try await Task.sleep(for: .milliseconds(500)) }
                 for target in Target.allCases {
                     try validate(token)
                     armed = target
-                    try await Task.sleep(for: .milliseconds(200))
+                    // Let SwiftUI publish enabled state before the authenticated lookup.
+                    try await Task.sleep(for: .milliseconds(reference ? 200 : 50))
                     try validate(token)
+                    let lookup = ProcessInfo.processInfo.systemUptime
                     try await client.press(target) {
                         try self.validate(token)
                         guard self.armed == target, self.phase == .running else {
                             throw CancellationError()
                         }
                         self.sentAt = ProcessInfo.processInfo.systemUptime
+                        self.searchMS[target] = Int(((self.sentAt - lookup) * 1000).rounded())
                     }
                     try validate(token)
                     // The button callback and the HTTP reply can arrive in either order.
-                    for _ in 0..<20 {
+                    for _ in 0..<100 {
                         if completed.last == target { break }
-                        try await Task.sleep(for: .milliseconds(50))
+                        try await Task.sleep(for: .milliseconds(10))
                     }
                     try validate(token)
                     guard completed.last == target else { throw RunnerClient.Failure.server("Callback") }
@@ -100,6 +121,10 @@ final class Session: ObservableObject {
     func hit(_ target: Target) {
         guard phase == .running, target == armed, sentAt > 0 else { return }
         let duration = (ProcessInfo.processInfo.systemUptime - sentAt) * 1000
+        let total = Int(((ProcessInfo.processInfo.systemUptime - started) * 1000).rounded())
+        if completed.isEmpty { firstMS = total }
+        if target == .gamma { elapsedMS = total }
+        tapMS[target] = Int(duration.rounded())
         completed.append(target)
         armed = nil
         sentAt = 0
@@ -111,8 +136,14 @@ final class Session: ObservableObject {
         switch error {
         case RunnerClient.Failure.keyRejected, RunnerClient.Failure.notPaired:
             finish("Schlüssel ungültig. Bitte neu koppeln.")
-        case RunnerClient.Failure.pairDenied, RunnerClient.Failure.pairUnavailable(_, _):
-            finish("Kopplung nicht bestätigt oder belegt. Benachrichtigung prüfen.")
+        case RunnerClient.Failure.pairDenied:
+            finish("Kopplung nicht bestätigt. Nach 15 Sekunden erneut versuchen. Bei Fokus die Mitteilungszentrale öffnen.")
+        case RunnerClient.Failure.pairUnavailable(let wait, let busy):
+            finish(busy ? "Eine Anfrage ist noch offen. Nach \(wait) s erneut koppeln." : "Bitte vor der nächsten Kopplung \(wait) s warten.")
+        case RunnerClient.Failure.server("Callback"):
+            finish("Test abgebrochen. Keine Rückmeldung der Taste. Kein automatischer zweiter Tipp.")
+        case RunnerClient.Failure.server("Profile"):
+            finish("Falscher Runner. Nur die geprüfte TouchLab-Version verwenden.")
         case is URLError, RunnerClient.Failure.notRunning:
             finish("Runner nicht erreichbar. Entwicklerabbild und Runner prüfen.")
         default:
@@ -125,6 +156,7 @@ final class Session: ObservableObject {
         armed = nil
         sentAt = 0
         fingerprint = ""
+        pairUntil = nil
         paired = client.isPaired
         work = nil
         log(summary)
@@ -137,6 +169,7 @@ final class Session: ObservableObject {
         armed = nil
         sentAt = 0
         fingerprint = ""
+        pairUntil = nil
         phase = .stopping
         message = "Lokal gestoppt. Beende Runner …"
         guard client.isPaired else {

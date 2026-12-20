@@ -1,5 +1,7 @@
 name: Build TouchLab
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       recipient:
@@ -10,7 +12,9 @@ permissions:
   contents: read
 jobs:
   packages:
-    if: github.event.repository.private == false && github.ref == 'refs/heads/main'
+    if: >-
+      github.event.repository.private == false && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'TouchLab client build age1'))
     runs-on: xcode-27
     timeout-minutes: 18
     env:
@@ -29,10 +33,10 @@ jobs:
         id: client
         run: bash tools/build-client.sh
       - name: Install build tools
-        if: success() || failure()
+        if: github.event_name == 'workflow_dispatch' && (success() || failure())
         run: brew install xcodegen age
       - name: Build limited XCTest runner
-        if: success() || failure()
+        if: github.event_name == 'workflow_dispatch' && (success() || failure())
         run: |
           RUNNER_OUT="$PWD/dist" bash patches/build-runner.sh --build
           python3 windows/ipa.py dist/TouchLab-Runner.ipa
@@ -40,8 +44,26 @@ jobs:
         if: success() || failure()
         env:
           DESTINATION: ${{ inputs.recipient }}
+          BUILD_MESSAGE: ${{ github.event.head_commit.message }}
         shell: bash
         run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            DESTINATION="${BUILD_MESSAGE#TouchLab client build }"
+            DESTINATION="${DESTINATION%%
+          fi
+          [[ "$DESTINATION" =~ ^age1[a-z0-9]{58}$ ]]
+          cd dist
+          test -f TouchLab-unsigned.ipa || test -f TouchLab-Runner.ipa
+          zip -q -X - *.ipa | age -r "$DESTINATION" -o ../packages.age
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: (success() || failure()) && hashFiles('packages.age') != ''
+        with:
+          name: sealed-test-builds
+          path: packages.age
+          if-no-files-found: error
+          retention-days: 1\n'*}"
+            brew install age
+          fi
           [[ "$DESTINATION" =~ ^age1[a-z0-9]{58}$ ]]
           cd dist
           test -f TouchLab-unsigned.ipa || test -f TouchLab-Runner.ipa

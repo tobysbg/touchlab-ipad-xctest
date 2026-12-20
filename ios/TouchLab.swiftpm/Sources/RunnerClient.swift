@@ -64,6 +64,8 @@ final class RunnerClient {
     private let session: URLSession = {
         let options = URLSessionConfiguration.ephemeral
         options.urlCache = nil
+        options.waitsForConnectivity = false
+        options.httpMaximumConnectionsPerHost = 3
         options.httpCookieStorage = nil
         options.urlCredentialStorage = nil
         options.connectionProxyDictionary = [:]
@@ -148,7 +150,7 @@ final class RunnerClient {
     /// One enveloped JSON-RPC call; returns its `result` object.
     func verify() async throws {
         try await checkProfile()
-        let info = try await call("device_info")
+        let info = try await call("device_info", timeout: 3)
         guard info["local_profile"] as? String == "ipad-lab-v1",
               info["ready"] as? Bool == true else { throw Failure.server("Profile") }
     }
@@ -156,18 +158,18 @@ final class RunnerClient {
     func press(_ target: Target, beforeTap: () throws -> Void) async throws {
         guard let bundle = Bundle.main.bundleIdentifier else { throw Failure.server("Bundle") }
         let match = try await call("find_element", ["element_id": target.id,
-                                    "element_type":"button", "bundle_id":bundle])
+                                    "element_type":"button", "bundle_id":bundle], timeout: 5)
         guard let ref = match["ref"] as? String, !ref.isEmpty,
               (match["match_count"] as? Int ?? 1) == 1 else { throw Failure.server("Target") }
         try Task.checkCancellation()
         try beforeTap()
-        let reply = try await call("tap", ["ref":ref])
+        let reply = try await call("tap", ["ref":ref], timeout: 5)
         guard reply["tapped"] as? Bool == true else { throw Failure.server("Tap") }
     }
 
     func shutdown() async throws {
         defer { forget() }
-        _ = try await call("config", ["stop_server":true])
+        _ = try await call("config", ["stop_server":true], timeout: 3)
     }
 
     private func call(_ method: String, _ params: [String: Any] = [:], timeout: TimeInterval = 15) async throws -> [String: Any] {
