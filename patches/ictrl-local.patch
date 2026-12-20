@@ -809,7 +809,7 @@ index e78aa6f638aa2533a79614ff21acc4d92708fb3b..54f1c1055758286adfb35c1a8e20282f
      /// Full, unredacted dump — used by the authenticated in-app "Copy Logs" action.
      func dump() -> String {
 diff --git a/iCTRLUITests/iCTRLUITests.swift b/iCTRLUITests/iCTRLUITests.swift
-index ee283060120036529456a08fc6581d78e4f34c19..103593d2f92ad11af0348fdd62ad21179fa202e4 100644
+index ee283060120036529456a08fc6581d78e4f34c19..a0bd28e28a8203315697dc232e7429e04d43c5c3 100644
 --- a/iCTRLUITests/iCTRLUITests.swift
 +++ b/iCTRLUITests/iCTRLUITests.swift
 @@ -1,4 +1,6 @@
@@ -1187,7 +1187,7 @@ index ee283060120036529456a08fc6581d78e4f34c19..103593d2f92ad11af0348fdd62ad2117
          case UNNotificationDismissActionIdentifier:
              Self.logBuffer.append("❌ \(kind) denied (dismiss)")
              authCompletion?(false)
-@@ -1194,420 +990,243 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+@@ -1194,420 +990,266 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
          return extendedTimeoutMethods.contains(method) ? extendedRpcTimeout : rpcTimeout
      }
  
@@ -1220,6 +1220,8 @@ index ee283060120036529456a08fc6581d78e4f34c19..103593d2f92ad11af0348fdd62ad2117
 +    private var frame: Frame?
 +    private var pending: Request?
 +    private var performing = false
++    // Coarse, non-sensitive failure stage sent only on the sealed reply to this request.
++    private var checkpoint = "start"
 +    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 +    private static let actionCategory = UNNotificationCategory(
 +        identifier: "TL_OPERATION",
@@ -1387,7 +1389,17 @@ index ee283060120036529456a08fc6581d78e4f34c19..103593d2f92ad11af0348fdd62ad2117
 -                    DispatchQueue.main.sync(execute: work)
 -                } else {
 -                    work()
--                }
++            let deadline = self.now + 40
++            DispatchQueue.main.async {
++                guard self.pending == nil, !self.performing, self.valid(owner), self.now < deadline,
++                      let bundle = p["bundle_id"]?.stringValue, self.allowed(bundle),
++                      let description = self.describe(method,p,bundle) else { reply(nil,.invalidRequest); return }
++                let old = self.frame
++                self.frame = nil
++                if method != "lab_screen" {
++                    guard let f = old, f.owner == owner, f.bundle == bundle, f.expiry > self.now,
++                          p["frame_id"] == .string(f.id) else { reply(nil,.invalidRequest); return }
+                 }
 -
 -                let ms = (ProcessInfo.processInfo.systemUptime - start) * 1000
 -                Self.logBuffer.recordTiming(method: method, ms: ms, ok: result.1 == nil, quiet: quiet)
@@ -1423,19 +1435,21 @@ index ee283060120036529456a08fc6581d78e4f34c19..103593d2f92ad11af0348fdd62ad2117
 -                        "\(method) exceeded \(Int(budget))s and may still be running on the device. " +
 -                        "Do NOT blindly retry — the action may have already succeeded. Call logs{text:\"\(method)\"} (an ordinary RPC on the non-UI lane, works even while UI calls are wedged) and look for '⏱ ✓ \(method)'. If UI calls keep timing out, reset rebuilds the accessibility connection."
 -                    )))
-+            let deadline = self.now + 40
-+            DispatchQueue.main.async {
-+                guard self.pending == nil, !self.performing, self.valid(owner), self.now < deadline,
-+                      let bundle = p["bundle_id"]?.stringValue, self.allowed(bundle),
-+                      let description = self.describe(method,p,bundle) else { reply(nil,.invalidRequest); return }
-+                let old = self.frame
-+                self.frame = nil
-+                if method != "lab_screen" {
-+                    guard let f = old, f.owner == owner, f.bundle == bundle, f.expiry > self.now,
-+                          p["frame_id"] == .string(f.id) else { reply(nil,.invalidRequest); return }
++                let request = Request(owner: owner, bundle: bundle, method: method, values: p,
++                                      previous: method == "lab_screen" ? nil : old, expires: deadline, reply: reply)
++                self.pending = request
++                let content = UNMutableNotificationContent()
++                content.title = bundle == Self.calculator ? "TouchLab · Rechner" : "TouchLab · Testfenster"
++                content.body = description
++                content.sound = .default
++                content.categoryIdentifier = Self.actionCategory.identifier
++                let id = request.id
++                UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id,content: content,trigger: nil)) { error in
++                    if error != nil { DispatchQueue.main.async { self.resolve(id,false) } }
                  }
--            }
--        }
++                DispatchQueue.main.asyncAfter(deadline: .now()+40) { [weak self] in self?.resolve(id,false) }
+             }
+         }
 -        srv.onLogsRequest = {
 -            let logs = Self.logBuffer.dumpRedacted()
 -            let timing = Self.logBuffer.timingSummary()
@@ -1573,18 +1587,7 @@ index ee283060120036529456a08fc6581d78e4f34c19..103593d2f92ad11af0348fdd62ad2117
 -                if !remote {             // nearby needs remote access
 -                    nearbyEnabled = false
 -                    Self.persistedNearby = false
-+                let request = Request(owner: owner, bundle: bundle, method: method, values: p,
-+                                      previous: method == "lab_screen" ? nil : old, expires: deadline, reply: reply)
-+                self.pending = request
-+                let content = UNMutableNotificationContent()
-+                content.title = bundle == Self.calculator ? "TouchLab · Rechner" : "TouchLab · Testfenster"
-+                content.body = description
-+                content.sound = .default
-+                content.categoryIdentifier = Self.actionCategory.identifier
-+                let id = request.id
-+                UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id,content: content,trigger: nil)) { error in
-+                    if error != nil { DispatchQueue.main.async { self.resolve(id,false) } }
-                 }
+-                }
 -                restartNeeded = true
 -            }
 -        }
@@ -1601,17 +1604,30 @@ index ee283060120036529456a08fc6581d78e4f34c19..103593d2f92ad11af0348fdd62ad2117
 -            Self.logBuffer.append("📡 Nearby name set to \"\(applied)\"")
 -            server?.refreshNearbyName()
 -        }
--
++    }
+ 
 -        if let portValue = params?["listen_port"]?.intValue {    // range checked above
 -            if UInt16(portValue) != newPort {
 -                newPort = UInt16(portValue)
 -                UserDefaults.standard.set(portValue, forKey: "serverPort")
 -                restartNeeded = true
-+                DispatchQueue.main.asyncAfter(deadline: .now()+40) { [weak self] in self?.resolve(id,false) }
-             }
-         }
+-            }
++    private func cancelPrompt() {
++        frame = nil
++        if let id = pending?.id { resolve(id,false) }
 +    }
- 
++    private func resolve(_ id: String, _ allow: Bool) {
++        guard let req = pending, req.id == id else { return }
++        pending = nil
++        let center = UNUserNotificationCenter.current()
++        center.removeDeliveredNotifications(withIdentifiers: [id])
++        center.removePendingNotificationRequests(withIdentifiers: [id])
++        guard valid(req.owner) else { req.reply(nil,.invalidRequest); return }
++        guard allow, now < req.expires else {
++            req.reply(["lab_failure":.string(now >= req.expires ? "timeout" : "denied")],nil)
++            return
+         }
+-
 -        if let on = nearbyChange {
 -            nearbyEnabled = on
 -            Self.persistedNearby = on
@@ -1623,28 +1639,21 @@ index ee283060120036529456a08fc6581d78e4f34c19..103593d2f92ad11af0348fdd62ad2117
 -                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
 -                    guard let self = self else { return }
 -                    self.postStatusNotification(detail: self.addressLines(port: port))
--                }
-+    private func cancelPrompt() {
-+        frame = nil
-+        if let id = pending?.id { resolve(id,false) }
-+    }
-+    private func resolve(_ id: String, _ allow: Bool) {
-+        guard let req = pending, req.id == id else { return }
-+        pending = nil
-+        let center = UNUserNotificationCenter.current()
-+        center.removeDeliveredNotifications(withIdentifiers: [id])
-+        center.removePendingNotificationRequests(withIdentifiers: [id])
-+        guard allow, valid(req.owner), now < req.expires else { req.reply(nil,.invalidRequest); return }
 +        performing = true
 +        // Allow the iPad notification sheet to close before consulting XCTest.
-+        DispatchQueue.main.asyncAfter(deadline: .now()+0.7) {
++        DispatchQueue.main.asyncAfter(deadline: .now()+1.15) {
 +            defer { self.performing = false }
++            self.checkpoint = "start"
 +            self.failedAction.set(false)
 +            var answer: [String:JSONValue]?
 +            let exception = ObjCException.catching { answer = self.act(req) }
 +            guard exception == nil, !self.failedAction.get(), self.valid(req.owner), let result = answer else {
 +                self.frame = nil
-+                req.reply(nil,.invalidRequest)
++                if self.valid(req.owner) {
++                    req.reply(["lab_failure":.string(self.checkpoint)],nil)
++                } else {
++                    req.reply(nil,.invalidRequest)
+                 }
 +                return
              }
 -        }
@@ -1675,11 +1684,16 @@ index ee283060120036529456a08fc6581d78e4f34c19..103593d2f92ad11af0348fdd62ad2117
 +    private func act(_ req: Request) -> [String:JSONValue]? {
 +        guard valid(req.owner), now < req.expires, !LockStateMonitor.shared().isLocked,
 +              !ForegroundApp.hasSystemAlert() else { return nil }
++        checkpoint = "foreground"
++        let app = XCUIApplication(bundleIdentifier: req.bundle)
++        guard app.state == .runningForeground else { return nil }
++        checkpoint = "process"
 +        let pid = ForegroundApp.frontmostPID()
 +        guard pid > 0, ForegroundApp.processID(forBundleID: req.bundle) == pid else { return nil }
-+        let app = XCUIApplication(bundleIdentifier: req.bundle)
++        checkpoint = "windows"
 +        let windows = app.windows
 +        guard app.state == .runningForeground, windows.count == 1 else { return nil }
++        checkpoint = "bounds"
 +        let window = windows.element(boundBy: 0)
 +        let box = window.frame
 +        let native = UIScreen.main.bounds.size
@@ -1693,12 +1707,15 @@ index ee283060120036529456a08fc6581d78e4f34c19..103593d2f92ad11af0348fdd62ad2117
 +            if let f = req.previous { return f.expiry > now && f.pid == pid && f.bounds == box }
 +            return true
 +        }
++        checkpoint = "recheck"
 +        guard safe() else { return nil }
 +        // Render only the selected app's window. Hide the status/notification area
 +        // and lower system strip. Never write screenshots or attach them to a test.
++        checkpoint = "screenshot"
 +        let shot = window.screenshot().image
 +        guard shot.size.width > 0, shot.size.height > 0,
 +              abs(shot.size.width / shot.size.height - box.width / box.height) < 0.001 else { return nil }
++        checkpoint = "jpeg"
 +        let format = UIGraphicsImageRendererFormat()
 +        format.scale = 1
 +        format.opaque = true
@@ -1718,7 +1735,9 @@ index ee283060120036529456a08fc6581d78e4f34c19..103593d2f92ad11af0348fdd62ad2117
 +            return ["jpeg": .string(jpeg.base64EncodedString()), "width": .int(pixels.width),
 +                    "height": .int(pixels.height), "frame_id": .string(f.id)]
 +        }
++        checkpoint = "changed"
 +        guard let previous = req.previous, previous.hash == signature else { return nil }
++        checkpoint = "target"
 +        let p = req.values
 +        if req.method == "lab_text" {
 +            guard req.bundle != Self.calculator, let text = p["text"]?.stringValue else { return nil }
@@ -1820,17 +1839,19 @@ index ee283060120036529456a08fc6581d78e4f34c19..103593d2f92ad11af0348fdd62ad2117
 -
 -        return (result, nil)
 +        guard choices.count == 1, let button = choices.first else { return nil }
++        checkpoint = "hittable"
 +        let expected = (button.label, button.identifier, button.frame)
 +        guard req.bundle == Self.calculator ? keys.contains(expected.0) : lab.contains(expected.1),
 +              expected.2.contains(point), button.isEnabled, button.isHittable,
 +              safe(), expected.0 == button.label, expected.1 == button.identifier,
 +              expected.2 == button.frame, !failedAction.get(), !halted.get() else { return nil }
++        checkpoint = "tap"
 +        button.tap()
 +        return ["tapped": .bool(true)]
      }
  
      private func wireNewServer(_ newServer: JSONRPCServer) {
-@@ -1986,24 +1605,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+@@ -1986,24 +1628,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
          center.removeDeliveredNotifications(withIdentifiers: [Self.remoteFailedNotifID])
      }
  
