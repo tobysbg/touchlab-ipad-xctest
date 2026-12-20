@@ -1,0 +1,1762 @@
+diff --git a/Makefile b/Makefile
+index 573e4c9dc02e79728f08ae137721f3114acc96fd..064042c45fb121981429d96b32562c1bac2ccfe3 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,3 +1,4 @@
++# Modified for the local iPad TouchLab prototype, 2026-12-20.
+ .PHONY: build ipa clean help
+ 
+ PROJECT       = iCTRL.xcodeproj
+@@ -49,7 +50,7 @@ $(PROJECT)/project.pbxproj: project.yml Config/Signing.xcconfig $(SIGNING_DEPS)
+ 	@command -v xcodegen >/dev/null || { echo "❌ xcodegen not found — brew install xcodegen"; exit 1; }
+ 	xcodegen generate --quiet
+ 
+-build: Frameworks/IDevice.xcframework $(PROJECT)/project.pbxproj
++build: $(PROJECT)/project.pbxproj
+ build:
+ 	@# Stamp BEFORE xcodebuild, not inside it. As an Xcode pre-build phase the
+ 	@# generated file is written after the Swift compile has already read it, so
+@@ -107,44 +108,7 @@ ipa: build
+ 	rm -rf "$(BUILD_DIR)/$(RUNNER_APP)/Frameworks/Testing.framework"
+ 	rm -f  "$(BUILD_DIR)/$(RUNNER_APP)/Frameworks/libXCTestSwiftSupport.dylib"
+ 	@rmdir "$(BUILD_DIR)/$(RUNNER_APP)/Frameworks" 2>/dev/null || true
+-	@# ── Back-compat shim for older iOS (see iCTRLCompat/XCTCompatShim.m) ──
+-	@# Xcode's prebuilt XCTRunner stub hard-binds classes that don't exist in the
+-	@# XCTest shipped by older Developer disk images, so the runner dies at launch
+-	@# with "Symbol not found: _OBJC_CLASS_$$_XCTCommandLineToolHelper" on e.g.
+-	@# iOS 16. We ship a dylib defining the missing class and re-point just that
+-	@# one bind record at it — the symbol is only touched on the --run-as-tool
+-	@# path, which testmanagerd-launched runs never take.
+-	@echo "🩹 Building + inserting the older-iOS compat shim..."
+-	@# Both steps below are one-shot: insert-dylib.py would refuse a second load command,
+-	@# and the bind record is already re-pointed, so retarget-bind-ordinal.py
+-	@# finds nothing to change and fails the build. That happens whenever `make
+-	@# ipa` runs twice without the runner being rebuilt in between, which reads
+-	@# as a broken build rather than as work already done. The patching runs on
+-	@# a copy that only replaces the binary once every step has succeeded — a
+-	@# half-patched runner (shim loaded, symbol not retargeted) would otherwise
+-	@# be mistaken for a finished one by the check below and shipped.
+-	@set -e; \
+-	APP="$(BUILD_DIR)/$(RUNNER_APP)"; \
+-	if otool -L "$$APP/$(RUNNER_BIN)" | grep -q libXCTCompatShim; then \
+-		echo "   ✅ shim already present — skipping"; \
+-		exit 0; \
+-	fi; \
+-	SDK="$$(xcrun --sdk iphoneos --show-sdk-path)"; \
+-	mkdir -p "$$APP/Frameworks"; \
+-	xcrun -sdk iphoneos clang -dynamiclib -arch arm64 -isysroot "$$SDK" \
+-		-mios-version-min=16.0 -install_name "@rpath/libXCTCompatShim.dylib" \
+-		-framework Foundation -o "$$APP/Frameworks/libXCTCompatShim.dylib" \
+-		iCTRLCompat/XCTCompatShim.m; \
+-	BIN="$$APP/$(RUNNER_BIN)"; TMP="$$BIN.patching"; \
+-	cp "$$BIN" "$$TMP"; \
+-	trap 'rm -f "$$TMP"' EXIT; \
+-	python3 Scripts/insert-dylib.py "$$TMP" "@rpath/libXCTCompatShim.dylib"; \
+-	ORD="$$(python3 Scripts/dylib-ordinal.py "$$TMP" libXCTCompatShim)"; \
+-	python3 Scripts/retarget-bind-ordinal.py "$$TMP" \
+-		'_OBJC_CLASS_$$_XCTCommandLineToolHelper' "$$ORD"; \
+-	python3 Scripts/retarget-undef-symbol.py "$$TMP" \
+-		'_OBJC_CLASS_$$_XCTCommandLineToolHelper' libXCTCompatShim; \
+-	mv "$$TMP" "$$BIN"
++	@# iPadOS 27 target. No legacy runner binary rewriting.
+ 	@echo "🧹 Removing dSYM debug symbols from the app..."
+ 	@# build-for-testing embeds a .dSYM inside the app; it is debug-symbol data,
+ 	@# not needed at runtime, and bloats the IPA (~3MB). Strip it before packaging.
+@@ -157,25 +121,13 @@ ipa: build
+ 	/usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLName string com.openminis.ictrl" "$$PLIST"; \
+ 	/usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" "$$PLIST"; \
+ 	/usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string ictrl" "$$PLIST"
+-	@echo "📡 Declaring the nearby Bonjour service type..."
+-	@# Advertising _ictrl._tcp (nearby discovery) fails with NoAuth unless the
+-	@# app declares the type. Only the nearby listener depends on it.
+-	@PLIST="$(BUILD_DIR)/$(RUNNER_APP)/Info.plist"; \
+-	/usr/libexec/PlistBuddy -c "Delete :NSBonjourServices" "$$PLIST" 2>/dev/null || true; \
+-	/usr/libexec/PlistBuddy -c "Add :NSBonjourServices array" "$$PLIST"; \
+-	/usr/libexec/PlistBuddy -c "Add :NSBonjourServices:0 string _ictrl._tcp" "$$PLIST"
+-	@echo "🏷  Aligning .xctest bundle id with the Runner..."
+-	@# Rewrite the embedded .xctest CFBundleIdentifier to match the Runner app id,
+-	@# so the plugin and its host share one identifier. Done BEFORE the re-sign so
+-	@# the new plist is covered by the signature. Runner id is read at runtime
+-	@# (not hardcoded).
++	@# Give the nested bundle a child ID for iLoader before signing.
+ 	@set -e; \
+ 	RUNNER_PLIST="$(BUILD_DIR)/$(RUNNER_APP)/Info.plist"; \
+ 	XCTEST_PLIST="$(BUILD_DIR)/$(RUNNER_APP)/PlugIns/$(XCTEST_BUNDLE)/Info.plist"; \
+ 	RUNNER_ID="$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$$RUNNER_PLIST")"; \
+ 	OLD_ID="$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$$XCTEST_PLIST")"; \
+-	/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $$RUNNER_ID" "$$XCTEST_PLIST"; \
+-	echo "   .xctest: $$OLD_ID -> $$RUNNER_ID"
++	/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $$RUNNER_ID.tests" "$$XCTEST_PLIST"
+ 	@echo "🔏 Re-signing Runner (identity read back from what xcodebuild signed)..."
+ 	@# Read the signing identity xcodebuild actually used, straight off the built
+ 	@# app — this reflects the Xcode project's automatic signing (team + cert),
+diff --git a/Scripts/sign-ipa.sh b/Scripts/sign-ipa.sh
+index 35a89666909d16bbafe4cfe52c26ef8e3ca7f666..cc690ceaa90a9165290139d0ff92561b398c0c25 100755
+--- a/Scripts/sign-ipa.sh
++++ b/Scripts/sign-ipa.sh
+@@ -1,4 +1,5 @@
+ #!/usr/bin/env bash
++# Modified for the local iPad TouchLab prototype, 2026-12-20.
+ #
+ # Re-sign an iCTRL .ipa with your own (paid) Apple Developer identity.
+ #
+@@ -211,14 +212,10 @@ sign() {
+         echo "$out" >&2; return 1; }
+ }
+ 
+-# ── 1. The .xctest takes the runner's bundle id ───────────────────────────
+-# Must happen BEFORE signing so the edited Info.plist is sealed by the
+-# signature. It shares the host's id rather than extending it the way an
+-# .appex does.
++# iLoader uses a child ID for the nested bundle. Set it before signing.
+ for xctest in "$APP"/PlugIns/*.xctest; do
+     [[ -d "$xctest" ]] || continue
+-    $PB -c "Set :CFBundleIdentifier $BUNDLE_ID" "$xctest/Info.plist"
+-    echo "   aligned $(basename "$xctest") → $BUNDLE_ID"
++    $PB -c "Set :CFBundleIdentifier $BUNDLE_ID.tests" "$xctest/Info.plist"
+ done
+ 
+ # ── 2. Inside out: loose dylibs, frameworks, plug-ins, then the app ───────
+diff --git a/TouchLabHost/App.swift b/TouchLabHost/App.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..c31cdec7927fa9184e7e3287c2b4d2ca43c6a4e6
+--- /dev/null
++++ b/TouchLabHost/App.swift
+@@ -0,0 +1,6 @@
++import SwiftUI
++
++// Empty Xcode UI test host. Not exported, signed for a device, or installed.
++@main struct TouchLabHost: App {
++    var body: some Scene { WindowGroup { Color.clear } }
++}
+diff --git a/iCTRLKit/AuthManager.swift b/iCTRLKit/AuthManager.swift
+index 1ed68e3c20c1db39ff84b92d71a80f1dd9688abc..84147b0685e9e941b0a34d3e11252a36ad7a6556 100644
+--- a/iCTRLKit/AuthManager.swift
++++ b/iCTRLKit/AuthManager.swift
+@@ -1,3 +1,4 @@
++// Modified for the local iPad TouchLab prototype, 2026-12-20.
+ import CryptoKit
+ import Foundation
+ 
+@@ -43,7 +44,7 @@ class AuthManager {
+ 
+     /// A session expires only after this long with no successful use. Every
+     /// authenticated request slides the window forward.
+-    static let inactivityWindow: TimeInterval = 30 * 24 * 60 * 60  // 30 days
++    static let inactivityWindow: TimeInterval = 10 * 60
+     /// Max sessions to keep; beyond this the least-recently-active are dropped.
+     static let maxSessions = 100
+     /// Hard cap on remembered nonces PER SESSION — a backstop against a client
+@@ -56,8 +57,6 @@ class AuthManager {
+     /// After a request is refused or times out, new requests are turned away
+     /// for this long, so a client cannot keep the approval prompt on screen.
+     static let pairCooldown: TimeInterval = 15
+-    /// How often a sliding `lastActiveAt` is flushed to disk.
+-    private static let persistUseInterval: TimeInterval = 3600
+     /// Stream tickets are single-use and die quickly.
+     private static let streamTicketTTL: TimeInterval = 60
+ 
+@@ -65,8 +64,6 @@ class AuthManager {
+ 
+     private var sessions: [String: AuthSession] = [:]
+     private let lock = NSLock()
+-    /// One-shot pairing bypass (see `armSingleAutoApproval`). Never persisted.
+-    private var autoApproveOnce = false
+     /// Pairing state: at most one request waits for the user at a time.
+     /// Pairing slots, one for requests from this device (loopback: the
+     /// iCTRL app, USB) and one for everyone else, so a remote caller holding
+@@ -88,14 +85,10 @@ class AuthManager {
+     /// window is refused rather than silently XORing two plaintexts under one
+     /// keystream.
+     private var seenNonces: [String: [String: Int]] = [:]
+-    private var lastPersistedUse: [String: Date] = [:]
+     /// ticket -> (session id, expiry). Consumed on first use.
+     private var streamTickets: [String: (sessionId: String, expires: Date)] = [:]
+ 
+-    private init() {
+-        loadFromKeychain()
+-        pruneExpired()
+-    }
++    private init() {} // No session restoration.
+ 
+     var activeSessions: [AuthSession] {
+         pruneExpired()
+@@ -104,41 +97,13 @@ class AuthManager {
+         return Array(sessions.values).sorted { $0.grantedAt > $1.grantedAt }
+     }
+ 
+-    /// Arm a ONE-SHOT auto-approval for the next pairing request.
+-    ///
+-    /// Enabled by launching the runner with `ICTRL_ALLOW_AUTH_ONCE=1` (e.g. from
+-    /// an Xcode scheme's environment variables). It exists so a dev run can
+-    /// re-pair headlessly after the key store is wiped, without someone having
+-    /// to tap Allow on the device.
+-    ///
+-    /// Deliberately single-use and process-scoped: it is consumed by the first
+-    /// pairing and never rearms, so a forgotten flag degrades to "one free pair
+-    /// per cold start" rather than a standing bypass. It is NOT persisted.
+-    func armSingleAutoApproval() {
+-        lock.lock()
+-        autoApproveOnce = true
+-        lock.unlock()
+-    }
+-
+-    /// Consume the one-shot grant, if armed. Returns whether it applied.
+-    private func takeSingleAutoApproval() -> Bool {
+-        lock.lock()
+-        defer { lock.unlock() }
+-        guard autoApproveOnce else { return false }
+-        autoApproveOnce = false
+-        return true
+-    }
+-
+     // MARK: - Pairing
+ 
+     /// Ask the user to approve a new client, then mint a 32-byte key.
+     ///
+     /// Every pairing needs the user's tap on the device; a client that already
+     /// holds a key never pairs again, so nothing is lost by not remembering
+-    /// earlier approvals. (A name-based shortcut would be worse than useless:
+-    /// `clientName` is whatever the requester claims.) The only exception is
+-    /// the developer's one-shot `ICTRL_ALLOW_AUTH_ONCE`, and never for a
+-    /// request from a nearby device.
++    /// earlier approvals. Every pairing requires explicit consent.
+     ///
+     /// One request may wait for the user at a time, and a refused or expired
+     /// request holds off new ones for `pairCooldown`.
+@@ -164,10 +129,6 @@ class AuthManager {
+         pairSlots[local] = slot
+         lock.unlock()
+ 
+-        if !nearby && takeSingleAutoApproval() {
+-            finishPairing(clientName: clientName, approved: true, local: local, completion: completion)
+-            return
+-        }
+         guard let delegate = delegate else {
+             // Nobody to ask means nobody approved.
+             finishPairing(clientName: clientName, approved: false, local: local, completion: completion)
+@@ -219,9 +180,10 @@ class AuthManager {
+             lastActiveAt: now
+         )
+         lock.lock()
+-        sessions[session.id] = session
++        sessions = [session.id: session] // Latest approval supersedes previous sessions.
++        seenNonces.removeAll()
++        streamTickets.removeAll()
+         lock.unlock()
+-        persist()
+         return session
+     }
+ 
+@@ -251,7 +213,7 @@ class AuthManager {
+             // The shared text may say what to DO (re-pair) but must never say
+             // WHY this particular call failed — "no such token" and "expired"
+             // have to stay indistinguishable from outside.
+-            throw SecureEnvelope.Failure(code: "auth_failed", message: "Authentication failed — this key is not usable. Re-pair to continue: POST /pair (the device user must tap Allow). Note a key is dropped after 30 days with no successful call, so a long-idle client must re-pair. If instead the clock is off you would get ts_skew, not this.")
++            throw SecureEnvelope.Failure(code: "auth_failed", message: "Authentication failed — this key is not usable. Re-pair to continue: POST /pair (the device user must tap Allow). Note a key is dropped after 10 minutes with no successful call, so a long-idle client must re-pair. If instead the clock is off you would get ts_skew, not this.")
+         }
+         let now = Date()
+         if now.timeIntervalSince(session.lastActiveAt) > Self.inactivityWindow {
+@@ -259,8 +221,7 @@ class AuthManager {
+             sessions.removeValue(forKey: p.tokId)
+             seenNonces.removeValue(forKey: p.tokId)
+             lock.unlock()
+-            persist()
+-            throw SecureEnvelope.Failure(code: "auth_failed", message: "Authentication failed — this key is not usable. Re-pair to continue: POST /pair (the device user must tap Allow). Note a key is dropped after 30 days with no successful call, so a long-idle client must re-pair. If instead the clock is off you would get ts_skew, not this.")
++            throw SecureEnvelope.Failure(code: "auth_failed", message: "Authentication failed — this key is not usable. Re-pair to continue: POST /pair (the device user must tap Allow). Note a key is dropped after 10 minutes with no successful call, so a long-idle client must re-pair. If instead the clock is off you would get ts_skew, not this.")
+         }
+         guard abs(now.timeIntervalSince1970 - Double(p.ts)) <= SecureEnvelope.timestampWindow else {
+             // Kept distinct: a client with a skewed clock must be told to fix
+@@ -269,7 +230,7 @@ class AuthManager {
+             throw SecureEnvelope.Failure(code: "ts_skew", message: "Timestamp outside ±120s window")
+         }
+         guard let key = session.key else {
+-            throw SecureEnvelope.Failure(code: "auth_failed", message: "Authentication failed — this key is not usable. Re-pair to continue: POST /pair (the device user must tap Allow). Note a key is dropped after 30 days with no successful call, so a long-idle client must re-pair. If instead the clock is off you would get ts_skew, not this.")
++            throw SecureEnvelope.Failure(code: "auth_failed", message: "Authentication failed — this key is not usable. Re-pair to continue: POST /pair (the device user must tap Allow). Note a key is dropped after 10 minutes with no successful call, so a long-idle client must re-pair. If instead the clock is off you would get ts_skew, not this.")
+         }
+ 
+         let plaintext = try SecureEnvelope.open(p, key: key)
+@@ -293,20 +254,12 @@ class AuthManager {
+         seen[p.nonceHex] = p.ts
+         seenNonces[p.tokId] = seen
+         session.lastActiveAt = now
+-        // A new source is worth writing at once; the same one only on the
+-        // usual hourly flush.
+-        let peerChanged = peer.map { $0.address != session.lastAddress || $0.via != session.lastVia } ?? false
+         if let peer {
+             session.lastAddress = peer.address
+             session.lastVia = peer.via
+         }
+         sessions[p.tokId] = session
+-        let needsPersist = peerChanged || (lastPersistedUse[p.tokId].map {
+-            now.timeIntervalSince($0) > Self.persistUseInterval
+-        } ?? true)
+-        if needsPersist { lastPersistedUse[p.tokId] = now }
+         lock.unlock()
+-        if needsPersist { persist() }
+ 
+         let seal: (String) -> String = { responseJSON in
+             SecureEnvelope.seal(responseJSON: responseJSON, key: key,
+@@ -357,7 +310,6 @@ class AuthManager {
+         session.lastVia = peer.via
+         sessions[sessionID] = session
+         lock.unlock()
+-        persist()
+     }
+ 
+     func revokeSession(id: String) {
+@@ -366,7 +318,6 @@ class AuthManager {
+         seenNonces.removeValue(forKey: id)
+         streamTickets = streamTickets.filter { $0.value.sessionId != id }
+         lock.unlock()
+-        persist()
+     }
+ 
+     func revokeAll() {
+@@ -375,7 +326,6 @@ class AuthManager {
+         seenNonces.removeAll()
+         streamTickets.removeAll()
+         lock.unlock()
+-        persist()
+     }
+ 
+     /// Remove long-idle sessions and cap the count. Safe to call often.
+@@ -396,57 +346,6 @@ class AuthManager {
+         seenNonces = seenNonces.filter { sessions[$0.key] != nil }
+         let removed = before - sessions.count
+         lock.unlock()
+-        if removed > 0 { persist() }
+         return removed
+     }
+-
+-    // MARK: - Persistence
+-
+-    /// Callers must NOT hold `lock`.
+-    private func persist() {
+-        lock.lock()
+-        let list = Array(sessions.values)
+-        lock.unlock()
+-        if let data = try? JSONEncoder.iso.encode(list) {
+-            TokenFileStore.save(data)
+-        }
+-    }
+-
+-    private func loadFromKeychain() {
+-        // (Name kept for call sites.) Loads from the sandbox file; also migrates a
+-        // legacy Keychain blob once. Records from the pre-v1 plaintext-token era
+-        // decode to nothing (no `key` field) and are simply dropped — those
+-        // clients must re-pair, which is intended: their UUID tokens carried no
+-        // key material and cannot drive the encrypted channel.
+-        var data = TokenFileStore.load()
+-        if data == nil, let legacy = KeychainStore.load() {
+-            data = legacy
+-            if let legacy = data { TokenFileStore.save(legacy) }
+-        }
+-        guard let data = data,
+-              let list = try? JSONDecoder.iso.decode([AuthSession].self, from: data) else {
+-            return
+-        }
+-        lock.lock()
+-        sessions = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
+-        lock.unlock()
+-    }
+-}
+-
+-// MARK: - ISO8601 JSON coders (stable date encoding for the token blob)
+-
+-private extension JSONEncoder {
+-    static let iso: JSONEncoder = {
+-        let e = JSONEncoder()
+-        e.dateEncodingStrategy = .iso8601
+-        return e
+-    }()
+-}
+-
+-private extension JSONDecoder {
+-    static let iso: JSONDecoder = {
+-        let d = JSONDecoder()
+-        d.dateDecodingStrategy = .iso8601
+-        return d
+-    }()
+-}
++}
+\ No newline at end of file
+diff --git a/iCTRLKit/JSONRPCServer.swift b/iCTRLKit/JSONRPCServer.swift
+index b2084742bdfe27850435d1bcafa59abe076f927f..a19bc7a3bd3b73459302a5a0439f63f158cfbabe 100644
+--- a/iCTRLKit/JSONRPCServer.swift
++++ b/iCTRLKit/JSONRPCServer.swift
+@@ -1,3 +1,4 @@
++// Modified for the local iPad TouchLab prototype, 2026-12-20.
+ import CryptoKit
+ import Foundation
+ import Network
+@@ -58,12 +59,11 @@ class JSONRPCServer {
+ 
+     private func log(_ message: String) {
+         onLog?(message)
+-        print(message)
+     }
+ 
+-    init(port: UInt16 = 8200, localOnly: Bool = false) {
+-        self.port = port
+-        self.localOnly = localOnly
++    init(port: UInt16 = 8200, localOnly: Bool = true) {
++        self.port = 8200
++        self.localOnly = true
+     }
+ 
+     func start() throws {
+@@ -76,13 +76,8 @@ class JSONRPCServer {
+             throw NSError(domain: "JSONRPCServer", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid port"])
+         }
+ 
+-        let listener: NWListener
+-        if localOnly {
+-            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
+-            listener = try NWListener(using: params)
+-        } else {
+-            listener = try NWListener(using: params, on: nwPort)
+-        }
++        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
++        let listener = try NWListener(using: params)
+         self.listener = listener
+ 
+         listener.stateUpdateHandler = { [weak self] state in
+@@ -111,11 +106,7 @@ class JSONRPCServer {
+ 
+         listener.newConnectionHandler = { [weak self] conn in
+             guard let self = self else { return }
+-            // Peer-to-peer peers belong to the nearby listener, which is only
+-            // open while the user has turned nearby discovery on. Without this
+-            // check, any AWDL link the device happens to have would reach 8200.
+-            if Self.isPeerToPeer(conn) {
+-                self.log("🚫 Refused \(conn.endpoint) on port \(self.port): peer-to-peer connections use the nearby listener")
++            if !self.isLoopback(conn) {
+                 conn.cancel()
+                 return
+             }
+@@ -396,7 +387,7 @@ class JSONRPCServer {
+ 
+             var acc = buffer
+             if let data = data, !data.isEmpty { acc.append(data) }
+-
++            guard acc.count <= 32768 else { connection.cancel(); return }
+             // A full HTTP request needs the header terminator AND, for a body, the
+             // whole Content-Length. If we don't have it all yet, keep receiving —
+             // TCP can split a request across segments (common under concurrent /
+@@ -495,25 +486,13 @@ class JSONRPCServer {
+     // MARK: - Routing
+ 
+     private func route(method: String, path: String, headers: [String: String], body: Data?, connection: NWConnection) {
+-        // Split off any query string so path matching is exact.
+-        let rawPath = path
+-        let pathOnly = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
+-        let query = rawPath.contains("?") ? String(rawPath.split(separator: "?", maxSplits: 1).dropFirst().first ?? "") : ""
+-
+-        switch (method, pathOnly) {
+-        case ("GET", "/"):
+-            handleDocPage(connection: connection, headers: headers)
+-
+-        case ("GET", "/schema"):
+-            handleSchema(connection: connection)
+-
+-        // Which device this is, before any key is chosen: clients store one
+-        // key per device and look it up by this id.
++        guard headers["origin"] == nil, headers["host"] == "127.0.0.1:8200",
++              method == "GET" || headers["content-type"]?.lowercased().hasPrefix("application/json") == true
++        else { return sendHTTPResponse(connection: connection, status: 403, body: "Forbidden") }
++        switch (method, path) {
+         case ("GET", "/whoami"):
+-            // Only what a client needs to pick its key: the name and anything
+-            // else about the device stay behind authentication (device_info).
+             let info: [String: Any] = [
+-                "device_id": NearbyIdentity.deviceID,
++                "local_profile": "ipad-lab-v1",
+                 "protocol_version": RPCMethodRegistry.protocolVersion,
+                 "server_version": RPCMethodRegistry.serverVersion,
+             ]
+@@ -523,74 +502,6 @@ class JSONRPCServer {
+             sendHTTPResponse(connection: connection, status: 200, contentType: "application/json",
+                              body: String(data: data, encoding: .utf8) ?? "{}", cors: false)
+ 
+-        case ("GET", "/skill"), ("GET", "/skill.md"), ("GET", "/SKILL.md"):
+-            handleSkill(connection: connection)
+-
+-        // Bootstrap: a working client, downloadable off the device itself, so a
+-        // caller that doesn't yet speak the v1 envelope can fetch one and start
+-        // immediately. Unauthenticated on purpose — it serves example code only,
+-        // never session data, and the protocol it implements is public anyway.
+-        // /skill/examples/* are kept as aliases: an installed copy of the manual
+-        // may still name them, and a 404 there would look like a broken build.
+-        case ("GET", "/skill/clients/python"), ("GET", "/skill/clients/ictrl_rpc.py"),
+-             ("GET", "/skill/examples/python"), ("GET", "/skill/examples/ictrl_rpc.py"),
+-             ("GET", "/client.py"):
+-            handleClientSource(connection: connection)
+-
+-        // The compiled client, for sandboxes with no Python. Static
+-        // aarch64-musl, so it runs in the Minis Alpine guest with no install
+-        // step — which matters there because that rootfs ships no interpreter.
+-        case ("GET", "/skill/clients/cli"), ("GET", "/skill/clients/ictrl"),
+-             ("GET", "/skill/examples/cli"), ("GET", "/skill/examples/ictrl"),
+-             ("GET", "/ictrl"):
+-            handleClientBinary(connection: connection)
+-
+-        case ("GET", "/skill/clients/cli.sh"), ("GET", "/skill/clients/ictrl.sh"),
+-             ("GET", "/skill/examples/cli.sh"), ("GET", "/skill/examples/ictrl.sh"):
+-            handleClientWrapper(connection: connection)
+-
+-        case ("GET", "/docs"):
+-            handleDocsPage(connection: connection)
+-
+-        case ("GET", "/stream"), ("GET", "/stream.ts"):
+-            handleVideoStream(headers: headers, query: query, connection: connection)
+-
+-        case ("GET", "/remote"):
+-            // The page itself is unauthenticated (it needs to load so the user can
+-            // paste a token). The RPC + stream calls it makes are authenticated.
+-            // Revalidated on every load: the page ships inside the runner, and a
+-            // Home Screen web app would otherwise keep an older copy after an update.
+-            sendHTTPResponse(connection: connection, status: 200,
+-                             headers: ["Cache-Control": "no-cache"],
+-                             contentType: "text/html; charset=utf-8", body: RemoteHTML.page)
+-
+-        // What a Home Screen web app made from /remote needs: its manifest
+-        // (which opens it full screen) and its icon. Unauthenticated, like the page.
+-        case ("GET", "/remote/manifest.webmanifest"):
+-            sendHTTPResponse(connection: connection, status: 200,
+-                             contentType: "application/manifest+json", body: RemoteHTML.manifest)
+-
+-        case ("GET", "/remote/icon.png"):
+-            sendHTTPData(connection: connection, status: 200,
+-                         headers: ["Cache-Control": "max-age=86400"],
+-                         contentType: "image/png", body: RemoteIcon.png)
+-
+-        // Logs can carry sensitive context even redacted. They are GETs that a
+-        // browser issues directly, so they can't carry an envelope body — they
+-        // use the same single-use ticket as /stream, minted over the encrypted
+-        // channel via the `stream_ticket` RPC.
+-        case ("GET", "/logs/files"):
+-            guard hasValidTicket(query) else { return sendUnauthorizedHTTP(connection) }
+-            handleLogFiles(connection: connection)
+-
+-        case ("GET", "/logs/history"):
+-            guard hasValidTicket(query) else { return sendUnauthorizedHTTP(connection) }
+-            handleLogHistory(connection: connection, query: query)
+-
+-        case ("GET", "/logs"):
+-            guard hasValidTicket(query) else { return sendUnauthorizedHTTP(connection) }
+-            handleLogs(connection: connection)
+-
+         case ("POST", "/pair"):
+             handlePair(body: body, connection: connection, isLoopback: isLoopback(connection),
+                        nearby: isNearby(connection))
+@@ -598,9 +509,6 @@ class JSONRPCServer {
+         case ("POST", "/rpc"):
+             handleRPC(headers: headers, body: body, connection: connection)
+ 
+-        case ("OPTIONS", _):
+-            sendHTTPResponse(connection: connection, status: 200, headers: corsHeaders(), body: "")
+-
+         default:
+             sendHTTPResponse(connection: connection, status: 404, body: "Not Found")
+         }
+@@ -795,13 +703,7 @@ class JSONRPCServer {
+ 
+     /// POST /pair — grant a 32-byte token key K after on-device approval.
+     ///
+-    /// Two modes, mirroring MinisApp's debug server:
+-    ///   - `{"client_name":"…","plain":true}` returns K in the clear. Accepted
+-    ///     ONLY from 127.0.0.1 (USB/iproxy), since anyone who sees the response
+-    ///     owns the device.
+-    ///   - `{"client_name":"…","pub":"<base64 raw 32B X25519>"}` wraps K against
+-    ///     an ephemeral device key, so it is safe over the LAN.
+-    ///
++    /// Only encrypted, local pairing is offered by the laboratory build.
+     /// Blocks until the user taps Allow (or the alert times out).
+     private func handlePair(body: Data?, connection: NWConnection, isLoopback: Bool, nearby: Bool) {
+         guard let body = body,
+@@ -812,26 +714,12 @@ class JSONRPCServer {
+             return
+         }
+ 
+-        let isPlain = obj["plain"] as? Bool ?? false
+-        var clientPub: Data?
+-        if !isPlain {
+-            guard let pubB64 = obj["pub"] as? String,
+-                  let pub = Data(base64Encoded: pubB64), pub.count == 32 else {
+-                sendPairError(connection, status: 400, code: "bad_request",
+-                              message: "Provide plain:true (loopback only) or pub (base64 raw 32B X25519)")
+-                return
+-            }
+-            clientPub = pub
+-        }
+-        if isPlain && !isLoopback {
+-            sendPairError(connection, status: 403, code: "plain_forbidden",
+-                          message: "Plain grant is localhost/USB only; use X25519 mode")
++        guard isLoopback, !nearby, clientName == "TouchLab", obj.count == 2,
++              let pub = obj["pub"] as? String, let clientPub = Data(base64Encoded: pub), clientPub.count == 32 else {
++            sendPairError(connection, status: 403, code: "unsupported", message: "Local TouchLab pairing required")
+             return
+         }
+-
+-        // Shown on the prompt and printed by the client, so a request from an
+-        // impostor on the network can be told apart from the user's own.
+-        let fingerprint = clientPub.map { Data(SHA256.hash(data: $0).prefix(4)).hexString }
++        let fingerprint = Data(SHA256.hash(data: clientPub).prefix(4)).hexString
+         AuthManager.shared.requestAuth(clientName: clientName, nearby: nearby, local: isLoopback,
+                                        fingerprint: fingerprint) { [weak self] outcome in
+             guard let self = self else { return }
+@@ -869,7 +757,6 @@ class JSONRPCServer {
+                 "expires": expires,
+             ]
+ 
+-            if let clientPub = clientPub {
+                 do {
+                     let devicePriv = Curve25519.KeyAgreement.PrivateKey()
+                     let devicePub = devicePriv.publicKey.rawRepresentation
+@@ -888,9 +775,6 @@ class JSONRPCServer {
+                                        message: "X25519 key agreement failed")
+                     return
+                 }
+-            } else {
+-                response["token"] = key.hexString
+-            }
+ 
+             if let data = try? JSONSerialization.data(withJSONObject: response, options: .prettyPrinted),
+                let json = String(data: data, encoding: .utf8) {
+@@ -1034,7 +918,7 @@ class JSONRPCServer {
+             sendAuthError(connection, status: status, code: failure.code, message: failure.message)
+             return
+         } catch {
+-            sendAuthError(connection, status: 401, code: "auth_failed", message: "Authentication failed — this key is not usable. Re-pair to continue: POST /pair (the device user must tap Allow). Note a key is dropped after 30 days with no successful call, so a long-idle client must re-pair. If instead the clock is off you would get ts_skew, not this.")
++            sendAuthError(connection, status: 401, code: "auth_failed", message: "Authentication failed — this key is not usable. Re-pair to continue: POST /pair (the device user must tap Allow). Note a key is dropped after 10 minutes with no successful call, so a long-idle client must re-pair. If instead the clock is off you would get ts_skew, not this.")
+             return
+         }
+ 
+@@ -1049,24 +933,8 @@ class JSONRPCServer {
+             return
+         }
+ 
+-        // `stream_ticket` is served here rather than in the action handler: it
+-        // mints credentials, so it must stay inside the authenticated boundary
+-        // and needs the token id this envelope authenticated as.
+-        if rpcRequest.method == "stream_ticket" {
+-            // Use the identity the envelope actually AUTHENTICATED as — never
+-            // re-read obj["tok"], which is unverified input.
+-            guard let issued = AuthManager.shared.issueStreamTicket(forTokenId: opened.tokId) else {
+-                sendSealed(connection, seal: seal,
+-                           json: Self.errorJSON(rpcRequest.id, .internalError))
+-                return
+-            }
+-            let result: [String: JSONValue] = [
+-                "ticket": .string(issued.ticket),
+-                "expires_in": .int(issued.expiresIn),
+-                "hint": .string("Append ?ticket=<ticket> to GET /stream or /logs. "
+-                              + "Single use, expires in \(issued.expiresIn)s."),
+-            ]
+-            sendSealed(connection, seal: seal, json: Self.resultJSON(rpcRequest.id, result))
++        guard ["device_info", "find_element", "tap", "config"].contains(rpcRequest.method) else {
++            sendSealed(connection, seal: seal, json: Self.errorJSON(rpcRequest.id, .invalidRequest))
+             return
+         }
+ 
+@@ -1076,16 +944,7 @@ class JSONRPCServer {
+         }
+ 
+         let method = rpcRequest.method
+-        var params = rpcRequest.params
+-        // `config` may widen who can reach the device (nearby discovery), which
+-        // only a caller on this device may do. Tell it where this request came
+-        // from; set here, after authentication, and overwriting any value the
+-        // caller sent, so it cannot be claimed.
+-        if method == "config" {
+-            var p = params ?? [:]
+-            p[Self.peerSourceParam] = .string(Self.peer(of: connection)?.via ?? PeerSource.other.rawValue)
+-            params = p
+-        }
++        let params = rpcRequest.params
+         handler(method, params) { [weak self] result, error in
+             let json = error.map { Self.errorJSON(rpcRequest.id, $0) }
+                 ?? Self.resultJSON(rpcRequest.id, result ?? [:])
+@@ -1173,15 +1032,7 @@ class JSONRPCServer {
+     /// address it knows. The id is random per installation and is already
+     /// advertised to nearby devices.
+     private func corsHeaders() -> [String: String] {
+-        [
+-            "Access-Control-Allow-Origin": "*",
+-            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+-            "Access-Control-Allow-Headers": Self.corsAllowHeaders,
+-            // Not listed in Access-Control-Expose-Headers: a web page must not
+-            // be able to read a stable device id cross-origin. Clients that
+-            // need it are not browsers.
+-            Self.deviceHeader: NearbyIdentity.deviceID,
+-        ]
++        ["Cache-Control": "no-store"]
+     }
+ 
+     static let deviceHeader = "X-ICTRL-Device"
+diff --git a/iCTRLUITests/EarlyURLHook.m b/iCTRLUITests/EarlyURLHook.m
+index 648c1b7223d74238191b16a1422a20d21fdf6ca0..8ea92fc5da6b2a5449e4ebb01a96e62c3dc91e03 100644
+--- a/iCTRLUITests/EarlyURLHook.m
++++ b/iCTRLUITests/EarlyURLHook.m
+@@ -1,3 +1,4 @@
++// Modified for the local iPad TouchLab prototype, 2026-12-20.
+ //
+ //  EarlyURLHook.m
+ //  Installs the ictrl:// URL capture hooks as early as possible — at bundle
+@@ -75,39 +76,8 @@ static const double kBootstrapMaxWindow = 300.0;
+ + (void)pollBootstrapOnce;
+ @end
+ 
+-/// Append one +load-era line DIRECTLY to today's persisted log file. These lines
+-/// run before Swift logging exists and are normally only flushed when setUp/URL
+-/// handling drains the buffer — but if the first-launch passcode interrupts
+-/// bootstrap, setUp never runs and those lines (incl. the bootstrap watchdog /
+-/// fallback activity) are lost, creating an observability black hole. So we also
+-/// write straight to the file here, so the recovery path is always traceable.
+-static void earlyLogWriteToFile(NSString *msg) {
+-    @try {
+-        NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES);
+-        if (dirs.count == 0) { return; }
+-        NSString *dir = [dirs[0] stringByAppendingPathComponent:@"Logs/iCTRL"];
+-        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+-        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+-        df.dateFormat = @"yyyy-MM-dd"; df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+-        NSString *day = [df stringFromDate:[NSDate date]];
+-        NSString *path = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"ictrl-%@.log", day]];
+-        NSDateFormatter *tf = [[NSDateFormatter alloc] init]; tf.dateFormat = @"HH:mm:ss.SSS";
+-        NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [tf stringFromDate:[NSDate date]], msg];
+-        int fd = open(path.fileSystemRepresentation, O_WRONLY | O_APPEND | O_CREAT, 0644);
+-        if (fd >= 0) { write(fd, line.UTF8String, strlen(line.UTF8String)); close(fd); }
+-    } @catch (__unused NSException *e) {}
+-}
+-
+-/// Record an event to the console, the drain buffer (for the in-memory log), AND
+-/// straight to the persisted file (so it survives a bootstrap that never reaches
+-/// setUp — see earlyLogWriteToFile).
+-static void earlyLog(NSString *msg) {
+-    NSLog(@"%@", msg);
+-    [sEarlyLock lock];
+-    if (sEarlyLogs) { [sEarlyLogs addObject:msg]; }
+-    [sEarlyLock unlock];
+-    earlyLogWriteToFile(msg);
+-}
++// Discard launch URLs and boot diagnostics without writing to disk.
++static void earlyLog(NSString *msg) { (void)msg; }
+ 
+ static void stashURL(NSURL *url) {
+     if (![[url.scheme lowercaseString] isEqualToString:@"ictrl"]) { return; }
+diff --git a/iCTRLUITests/LogBuffer.swift b/iCTRLUITests/LogBuffer.swift
+index e78aa6f638aa2533a79614ff21acc4d92708fb3b..54f1c1055758286adfb35c1a8e20282f4a724050 100644
+--- a/iCTRLUITests/LogBuffer.swift
++++ b/iCTRLUITests/LogBuffer.swift
+@@ -1,3 +1,4 @@
++// Modified for the local iPad TouchLab prototype, 2026-12-20.
+ import Foundation
+ 
+ class LogBuffer {
+@@ -101,21 +102,7 @@ class LogBuffer {
+         }
+     }
+ 
+-    func append(_ message: String) {
+-        let now = Date()
+-        let timestamp = dateFormatter.string(from: now)
+-        let entry = "[\(timestamp)] \(message)"
+-
+-        lock.lock()
+-        entries.append(entry)
+-        if entries.count > capacity {
+-            entries.removeFirst(entries.count - capacity)
+-        }
+-        writeToFile(entry, date: now)   // persist under the same lock (ordered, thread-safe)
+-        lock.unlock()
+-
+-        print(entry)
+-    }
++    func append(_ message: String) {} // No command or argument logging.
+ 
+     /// Append one line to today's log file, rotating the handle at midnight.
+     /// Must be called with `lock` held. Failures are swallowed (logging must
+@@ -179,17 +166,7 @@ class LogBuffer {
+     /// Append a line straight to today's log file with a low-level POSIX write —
+     /// safe to call from atexit / signal handlers where the normal (locking,
+     /// ObjC) path isn't. Best-effort; ignores errors.
+-    func appendDirectToFile(_ message: String) {
+-        guard let dir = logsDirectory else { return }
+-        let day = fileDateFormatter.string(from: Date())
+-        let path = dir.appendingPathComponent("ictrl-\(day).log").path
+-        let line = "[exit] \(message)\n"
+-        let fd = open(path, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+-        if fd >= 0 {
+-            _ = line.withCString { cstr in write(fd, cstr, strlen(cstr)) }
+-            close(fd)
+-        }
+-    }
++    func appendDirectToFile(_ message: String) {}
+ 
+     /// Full, unredacted dump — used by the authenticated in-app "Copy Logs" action.
+     func dump() -> String {
+diff --git a/iCTRLUITests/iCTRLUITests.swift b/iCTRLUITests/iCTRLUITests.swift
+index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36377cd99c 100644
+--- a/iCTRLUITests/iCTRLUITests.swift
++++ b/iCTRLUITests/iCTRLUITests.swift
+@@ -1,3 +1,4 @@
++// Modified for the local iPad TouchLab prototype, 2026-12-20.
+ import XCTest
+ import UserNotifications
+ import UIKit
+@@ -6,7 +7,6 @@ import Network
+ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+     private var server: JSONRPCServer?
+     private var app: XCUIApplication!
+-    private var actionHandler: ActionHandler?
+     private var pendingAuthCompletions: [String: (Bool) -> Void] = [:]
+     /// Notification id of the pairing request awaiting an answer (at most one).
+     private var currentAuthRequestID: String?
+@@ -321,7 +321,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+     /// Swallow XCTest failure reports so a slow/hung interaction can't tear the
+     /// test (and the server) down. (WebDriverAgent overrides the same path.)
+     override func record(_ issue: XCTIssue) {
+-        Self.logBuffer.append("⚠️ XCTest issue swallowed: \(issue.compactDescription.prefix(120))")
++        failedAction.set(true)
+         // Intentionally NOT calling super — do not propagate the failure.
+     }
+ 
+@@ -358,9 +358,10 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+         // Record WHY the test is ending — this is the main place a silent exit
+         // shows up (XCTest tears the test down → server stops).
+         Self.logBuffer.append("🚪 tearDownWithError — test ending, stopping server. keepRunning=\(keepRunning)")
++        halted.set(true)
++        AuthManager.shared.revokeAll()
+         server?.stop()
+         server = nil
+-        actionHandler = nil
+     }
+ 
+     func testStartServer() throws {
+@@ -398,62 +399,16 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+         // is after unlock in practice).
+         let lockedAtStart = LockStateMonitor.shared().isLocked
+         Self.logBuffer.append("🔐 startup lock state: \(lockedAtStart ? "LOCKED" : "unlocked")")
+-
+-        // Prune old daily log files and note where logs are persisted.
+-        Self.logBuffer.pruneOldLogFiles()
+-        if let dir = Self.logBuffer.logDirectoryPath {
+-            Self.logBuffer.append("🗂 Logs persist to \(dir)/ictrl-YYYY-MM-DD.log")
+-        }
+-
+-        actionHandler = ActionHandler(app: app)
+-
+-        // Restore persisted preferences (fresh install → local only, port 8200)
+-        remoteAccessEnabled = Self.persistedRemoteAccess
+-        let port = Self.persistedPort
+-        server = JSONRPCServer(port: port, localOnly: !remoteAccessEnabled)
++        server = JSONRPCServer(port: 8200, localOnly: true)
+ 
+         // Pairing is approved from a notification on the device.
+         AuthManager.shared.delegate = self
+ 
+-        // Dev convenience: ICTRL_ALLOW_AUTH_ONCE=1 (set in the Xcode scheme's
+-        // environment) auto-approves the FIRST pairing after this cold start, so
+-        // a debug run can re-pair without someone tapping Allow on the device.
+-        // It is consumed by that one pairing and never rearms — a flag left set
+-        // costs one free pair per launch, not a standing bypass. Never persisted.
+-        //
+-        // Always log what was read, including when the variable is absent or set
+-        // to something we don't accept: silence would be indistinguishable from
+-        // "typo'd the value", which is exactly the case you need to diagnose.
+-        let authOnceRaw = ProcessInfo.processInfo.environment["ICTRL_ALLOW_AUTH_ONCE"]
+-        if authOnceRaw == "1" {
+-            AuthManager.shared.armSingleAutoApproval()
+-            Self.logBuffer.append(
+-                "🔓 ICTRL_ALLOW_AUTH_ONCE=1 — ARMED: the next /pair auto-approves without an "
+-                + "on-device tap. Single use: it is consumed by that one pairing and does not rearm.")
+-        } else if let raw = authOnceRaw {
+-            Self.logBuffer.append(
+-                "🔒 ICTRL_ALLOW_AUTH_ONCE=\"\(raw)\" — NOT armed (only the exact value \"1\" is "
+-                + "accepted). /pair will require an on-device Allow tap.")
+-        } else {
+-            Self.logBuffer.append(
+-                "🔒 ICTRL_ALLOW_AUTH_ONCE unset — /pair requires an on-device Allow tap. "
+-                + "Set it to \"1\" in the Xcode scheme's environment to auto-approve the first pairing.")
+-        }
+-
+         if let s = server { configureServerCallbacks(s) }
+ 
+         do {
+             try server?.start()
+-            if remoteAccessEnabled {
+-                nearbyEnabled = Self.persistedNearby
+-                if nearbyEnabled { server?.startNearby() }
+-                let address = getDeviceAddress()
+-                announceRemoteReady(address: address)
+-            } else {
+-                Self.persistedNearby = false
+-                Self.logBuffer.append("🔒 Server started on 127.0.0.1:8200 (local only)")
+-                postStatusNotification(detail: L10n.t(.localOnlyBody))
+-            }
++            postStatusNotification(detail: L10n.t(.localOnlyBody))
+         } catch {
+             Self.logBuffer.append("🔴 Failed to start server: \(error)")
+             sendNotification(
+@@ -464,32 +419,10 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+ 
+         keepRunning = true
+         wireServerStateChange()
+-        observeNetworkChanges()
+-        requestLocalNetworkAtLaunch()
+-
+-        // When the app comes back to the foreground (e.g. the user opened it to
+-        // grant the Local Network permission), re-verify remote reachability — if
+-        // it now works we clear the failure notification and post a fresh success.
+-        NotificationCenter.default.addObserver(
+-            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil
+-        ) { [weak self] _ in
+-            // Only react when we're recovering from a reported failure (the user
+-            // likely just went to grant the permission). verify() reads the
+-            // reportedRemoteFailure flag to decide whether to announce success and
+-            // whether to re-post the failure, so we DON'T clear it here.
+-            guard let self = self, self.remoteAccessEnabled, self.reportedRemoteFailure else { return }
+-            Self.logBuffer.append("🔄 app active after remote failure — re-verifying reachability")
+-            self.verifyRemoteReachableThenNotify(address: self.getDeviceAddress(), announceSuccess: false)
+-        }
+-
+-        // Drain immediately on any incoming URL rather than waiting for the
+-        // safety timer — a warm runner would otherwise take up to 2s to bounce
+-        // back, which reads as "the callback didn't work".
+         URLSchemeHandler.shared.onURLReceived = { [weak self] in
+             DispatchQueue.main.async { self?.handlePendingCallbackIfAny() }
+         }
+ 
+-        // If launched via ictrl://start?callback=..., jump back to the caller now.
+         handlePendingCallbackIfAny()
+ 
+         // Background the runner now that the server is listening.
+@@ -626,14 +559,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+ 
+     // MARK: - URL Scheme Callback
+ 
+-    /// Drain any pending ictrl:// URLs and, for each start URL carrying a
+-    /// callback, jump back to the caller with the server status/address.
+-    /// Guards against re-entering the drain from a nested run loop.
+-    ///
+-    /// The start path spins `RunLoop.current.run(until:)` for up to 8s waiting
+-    /// for the server to listen. That nested loop happily dispatches the timer
+-    /// and the wake-up hook, which would re-enter this and consume the very URL
+-    /// the outer call is still working on.
++    /// Drain start/stop events. Drop arbitrary callback URLs.
+     private var isDrainingURLs = false
+ 
+     private func handlePendingCallbackIfAny() {
+@@ -647,10 +573,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+     }
+ 
+     private func handleOneURL(_ url: URL) {
+-        Self.logBuffer.append("🔗 handling \(url.absoluteString)")
+-        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+-        let items = comps?.queryItems ?? []
+-
+         let host = url.host?.lowercased()
+ 
+         // ictrl://stop — ask to stop the server.
+@@ -664,110 +586,8 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+             Self.logBuffer.append("🔗 ictrl://stop — asking for confirmation on the device")
+             sendNotification(title: L10n.t(.stopConfirmTitle), body: L10n.t(.stopConfirmBody),
+                              category: Self.stopConfirmCategoryID, identifier: Self.stopConfirmNotifID)
+-            let callback = items.first(where: { $0.name == "callback" })?.value
+-                .flatMap { Self.normalizeCallback($0) }
+-            if let callback {
+-                var cb = URLComponents(url: callback, resolvingAgainstBaseURL: false)
+-                var q = cb?.queryItems ?? []
+-                q.append(URLQueryItem(name: "status", value: "confirm"))
+-                cb?.queryItems = q
+-                if let final = cb?.url { openCallback(final, attempt: 1) }
+-            }
+-            return
+-        }
+-
+-        // Only the "start" host triggers a callback jump; others are ignored.
+-        guard host == "start" || host == nil else {
+-            Self.logBuffer.append("🔗 Ignored ictrl:// host: \(host ?? "")")
+-            return
+-        }
+-
+-        guard let callbackRaw = items.first(where: { $0.name == "callback" })?.value,
+-              !callbackRaw.isEmpty,
+-              let callbackURL = Self.normalizeCallback(callbackRaw) else {
+-            Self.logBuffer.append("🔗 ictrl://start with no callback — server is running")
+-            return
+-        }
+-
+-        // The server starts asynchronously (and a passcode prompt may have delayed
+-        // everything). Wait — briefly — for it to actually be listening before we
+-        // report status, so we don't hand the caller a false "failed".
+-        let deadline = Date().addingTimeInterval(8)
+-        while !(server?.isRunning ?? false) && Date() < deadline {
+-            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.2))
+-        }
+-
+-        let running = server?.isRunning ?? false
+-        Self.logBuffer.append("🔙 server running=\(running) after wait")
+-        let address = remoteAccessEnabled ? "\(getDeviceAddress()):\(server?.port ?? 8200)"
+-                                          : "127.0.0.1:\(server?.port ?? 8200)"
+-        let status = running ? "ready" : "failed"
+-
+-        // Append status + address to the callback URL.
+-        var cb = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)
+-        var q = cb?.queryItems ?? []
+-        q.append(URLQueryItem(name: "status", value: status))
+-        // Whoever opened ictrl://start chose the callback, so the address goes
+-        // only to the companion app's scheme; anyone else learns the status.
+-        if callbackURL.scheme?.lowercased() == Self.companionScheme {
+-            q.append(URLQueryItem(name: "address", value: address))
+-        }
+-        cb?.queryItems = q
+-
+-        guard let finalURL = cb?.url else {
+-            Self.logBuffer.append("🔗 Failed to build callback URL")
+-            return
+-        }
+-
+-        Self.logBuffer.append("🔙 Callback → \(callbackURL.scheme ?? "")://…?status=\(status)")
+-        // Off the main thread: ForegroundApp.open blocks on a semaphore for up
+-        // to 5s waiting for the XCTest daemon, and doing that on main stalls the
+-        // very run loop the server needs to keep answering.
+-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+-            self?.openCallback(finalURL, attempt: 1)
+-        }
+-    }
+-
+-    /// Accept a callback either as a full URL ("minis://home") or as a bare scheme
+-    /// ("minis" → "minis://"), so callers don't have to URL-encode a scheme.
+-    /// The iCTRL app's URL scheme.
+-    static let companionScheme = "ictrl-app"
+-
+-    static func normalizeCallback(_ raw: String) -> URL? {
+-        if let u = URL(string: raw), u.scheme != nil {
+-            return u
+-        }
+-        // No scheme separator — treat the whole thing as a scheme name.
+-        let scheme = raw.hasSuffix("://") ? String(raw.dropLast(3)) : raw
+-        guard !scheme.isEmpty,
+-              scheme.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "+" || $0 == "." })
+-        else { return nil }
+-        return URL(string: "\(scheme)://")
+-    }
+-
+-    /// Open the callback URL. From inside the XCTest runner, UIApplication.open is
+-    /// unreliable (it returns false), so we open via LSApplicationWorkspace
+-    /// (ForegroundApp.openURL) — the same private path that reliably launches
+-    /// apps from the runner. UIApplication.open is kept as a last-resort fallback.
+-    private func openCallback(_ url: URL, attempt: Int) {
+-        if ForegroundApp.open(url) {
+-            Self.logBuffer.append("🔙 Callback opened via XCTest daemon")
+-            return
+-        }
+-        DispatchQueue.main.async {
+-            UIApplication.shared.open(url, options: [:]) { ok in
+-                if ok {
+-                    Self.logBuffer.append("🔙 Callback opened via UIApplication (attempt \(attempt))")
+-                } else if attempt < 3 {
+-                    Self.logBuffer.append("🔙 Callback open failed, retrying (\(attempt))")
+-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+-                        self.openCallback(url, attempt: attempt + 1)
+-                    }
+-                } else {
+-                    Self.logBuffer.append("🔙 Callback gave up after \(attempt) attempts")
+-                }
+-            }
+         }
++        // Never open caller-provided URLs.
+     }
+ 
+     // MARK: - Notifications Setup
+@@ -795,11 +615,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+         )
+ 
+         // Register server-ready category with actions
+-        let enableRemoteAction = UNNotificationAction(
+-            identifier: Self.enableRemoteActionID,
+-            title: L10n.t(.enableRemote),
+-            options: [.authenticationRequired]
+-        )
+         let stopServerAction = UNNotificationAction(
+             identifier: Self.stopServerActionID,
+             title: L10n.t(.stopServer),
+@@ -807,7 +622,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+         )
+         let serverReadyCategory = UNNotificationCategory(
+             identifier: Self.serverReadyCategoryID,
+-            actions: [enableRemoteAction, stopServerAction],
++            actions: [stopServerAction],
+             intentIdentifiers: [],
+             options: []
+         )
+@@ -907,40 +722,13 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+             return
+         }
+ 
+-        // Handle "Disable Remote Access"
+-        if actionID == Self.disableRemoteActionID {
+-            Self.logBuffer.append("🔒 Remote access disabled via notification")
+-            disableRemoteAccess()
+-            completionHandler()
+-            return
+-        }
+-
+-        // Handle "Stop Server"
+         if actionID == Self.stopServerActionID {
+-            Self.logBuffer.append("🛑 Server stopped via notification")
+-            server?.stop()
+-            completionHandler()
+-            return
+-        }
+-
+-        // Handle "Enable / Disable Nearby Discovery"
+-        if actionID == Self.enableNearbyActionID {
+-            Self.logBuffer.append("📡 Nearby discovery enabled via notification")
+-            setNearby(true)
+-            completionHandler()
+-            return
+-        }
+-        if actionID == Self.disableNearbyActionID {
+-            Self.logBuffer.append("📴 Nearby discovery disabled via notification")
+-            setNearby(false)
+-            completionHandler()
+-            return
+-        }
+-
+-        // Handle "Enable Remote Access" from server-ready notification
+-        if actionID == Self.enableRemoteActionID {
+-            Self.logBuffer.append("🌐 Remote access enabled via notification")
+-            enableRemoteAccess()
++            halted.set(true)
++            AuthManager.shared.revokeAll()
++            DispatchQueue.main.async { [weak self] in
++                self?.server?.stop()
++                self?.keepRunning = false
++            }
+             completionHandler()
+             return
+         }
+@@ -1194,420 +982,109 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+         return extendedTimeoutMethods.contains(method) ? extendedRpcTimeout : rpcTimeout
+     }
+ 
+-    /// Wire RPC dispatch + public logs onto a server instance.
+-    private func configureServerCallbacks(_ srv: JSONRPCServer) {
+-        // Advertising can start late (awdl0 appears once Wi-Fi is on), so the
+-        // status notification follows the advertiser rather than the toggle.
+-        srv.onNearbyStateChange = { [weak self, weak srv] status in
+-            DispatchQueue.main.async {
+-                guard let self = self, let srv = srv, self.server === srv else { return }
+-                Self.logBuffer.append("📡 Nearby status: \(status.rawValue)")
+-                self.postStatusNotification(detail: self.addressLines(port: srv.port), silent: true)
+-                if status == .denied {
+-                    // Also catches access revoked while running; the re-check
+-                    // it starts clears it again if that was something else.
+-                    self.setLocalNetworkAccess("denied")
+-                    self.requestLocalNetworkForNearby()
+-                }
+-                // Advertising at all proves the permission.
+-                if status == .advertising { self.setLocalNetworkAccess("granted") }
+-            }
+-        }
+-        srv.onRPCRequest = { [weak self] method, params, completion in
+-            guard let self = self else {
+-                completion(nil, .internalError)
+-                return
+-            }
++    // TouchLab has no dispatch path into the general automation engine.
++    private let halted = Atomic(false)
++    private let failedAction = Atomic(false)
++    private struct Target {
++        let bundle: String
++        let identifier: String
++        let ref = UUID().uuidString
++        let expires = ProcessInfo.processInfo.systemUptime + 5.0
++    }
+ 
+-            // Run the work on the serial RPC queue with a watchdog timeout so a
+-            // hung call reports back to the client instead of stalling forever.
+-            let done = DispatchSemaphore(value: 0)
+-            var replied = false
+-            let replyLock = NSLock()
+-
+-            func replyOnce(_ result: ([String: JSONValue]?, JSONRPCError?)) {
+-                replyLock.lock()
+-                let first = !replied
+-                replied = true
+-                replyLock.unlock()
+-                if first { completion(result.0, result.1) }
+-            }
++    private var target: Target?     // accessed only on main
++    private typealias LabResult = ([String: JSONValue]?, JSONRPCError?)
+ 
+-            // Non-UI methods take their own lane so diagnosis and recovery stay
+-            // available while the serial UI queue is wedged.
+-            let isUIMethod = !Self.nonUIMethods.contains(method)
+-            let queue = isUIMethod ? self.rpcQueue : self.nonUIQueue
+-            // Read-only polls (a log viewer pulling `logs`, a client list
+-            // re-reading `config`) would otherwise fill the very log being
+-            // read with their own request lines. They still count in timing
+-            // stats, and a failure is still logged.
+-            let quiet = method == "logs" || method == "recent_logs"
+-                || (method == "config" && (params ?? [:]).keys.allSatisfy { $0 == JSONRPCServer.peerSourceParam })
+-
+-            // Circuit breaker: once the UI channel has hung repeatedly, stop
+-            // adding to the backlog. Each queued call would wait out the stuck
+-            // one and then likely hang itself, so the queue grows without ever
+-            // draining. Failing immediately with a recovery hint is strictly
+-            // better than a client blocking for minutes.
+-            if isUIMethod, let tripped = self.uiBreakerMessage() {
+-                Self.logBuffer.append("⛔️ \(method) rejected — UI channel unhealthy")
+-                completion(nil, .serverError(tripped))
++    private func configureServerCallbacks(_ srv: JSONRPCServer) {
++        srv.onRPCRequest = { [weak self] method, values, reply in
++            guard let self = self, !self.halted.get() else {
++                reply(nil, .invalidRequest)
+                 return
+             }
+-
+-            // reset is the documented way out of a tripped breaker, so give the
+-            // UI channel a clean slate — otherwise the next UI call is rejected
+-            // by the very state reset was called to clear.
+-            if method == "reset" { self.noteUISuccess() }
+-
+-            // Set once the call actually begins — a timeout reply has to say
+-            // whether this call ran and hung, or is still waiting behind another.
+-            let started = Atomic(false)
+-
+-            queue.async {
+-                let start = ProcessInfo.processInfo.systemUptime
+-                var result: ([String: JSONValue]?, JSONRPCError?) = (nil, .internalError)
+-                started.set(true)
+-                if isUIMethod { self.setUIInFlight(method) }
+-
+-                // Log the request WITH key params BEFORE running it, so if this
+-                // call crashes/hangs the persisted log shows exactly what was
+-                // invoked (e.g. which element tap_element targeted). Redaction in
+-                // the log layer masks sensitive values.
+-                if !quiet { Self.logBuffer.append("→ \(method) \(Self.summarizeParams(params))") }
+-
+-                // XCUITest UI interactions (tap/swipe/type/…) MUST run on the main
+-                // thread — calling them off-main throws an ObjC NSException that,
+-                // uncaught on a background queue, aborts the whole runner (observed
+-                // crash). So we hop to the main thread for the actual dispatch, and
+-                // wrap it in an Obj-C @try/@catch so a stale/non-hittable element
+-                // turns into a JSON-RPC error instead of a SIGABRT.
+-                let work = {
+-                    if method == "config" {
+-                        result = self.handleConfig(params)
+-                    } else if let handler = self.actionHandler {
+-                        let reason = ObjCException.catching {
+-                            result = handler.dispatch(method: method, params: params)
+-                        }
+-                        if let reason = reason {
+-                            result = (nil, .serverError(
+-                                "\(method) failed: \(reason). The element may be gone/off-screen/not hittable, or the UI changed — re-check with page_source and retry."
+-                            ))
+-                        }
+-                    } else {
+-                        result = (nil, .internalError)
+-                    }
+-                }
+-                // Only XCUITest UI interactions must run on the main thread. Pure
+-                // data/network methods (config, resolve_app, device_info, list_apps,
+-                // logs, lock state) run directly on the RPC queue — no reason to
+-                // hop to (and potentially block) the main thread for them.
+-                if Self.mainThreadMethods.contains(method) && !Thread.isMainThread {
+-                    DispatchQueue.main.sync(execute: work)
+-                } else {
+-                    work()
++            let p = values ?? [:]
++            if method == "config" {
++                guard p == ["stop_server": .bool(true)] else {
++                    reply(nil, .invalidRequest)
++                    return
+                 }
+-
+-                let ms = (ProcessInfo.processInfo.systemUptime - start) * 1000
+-                Self.logBuffer.recordTiming(method: method, ms: ms, ok: result.1 == nil, quiet: quiet)
+-                // Completing at all proves the UI channel is alive, even if the
+-                // action itself failed (element not found is a healthy answer).
+-                if isUIMethod { self.setUIInFlight(nil); self.noteUISuccess() }
+-                if let err = result.1 { Self.logBuffer.append("← ERR \(method): \(err.message)") }
+-                done.signal()
+-                replyOnce(result)  // may be a no-op if the watchdog already replied
+-            }
+-
+-            // Watchdog: if the work doesn't finish in time, tell the client now.
+-            let budget = Self.rpcBudget(for: method, params: params)
+-            DispatchQueue.global().async {
+-                if done.wait(timeout: .now() + budget) == .timedOut {
+-                    // Queued, not hung: this call never started because another
+-                    // one holds the serial UI queue. It will still run once that
+-                    // finishes — the caller must know that before retrying.
+-                    if isUIMethod, !started.get(), let holder = self.uiInFlightSummary() {
+-                        Self.logBuffer.append("⏱ TIMEOUT \(method) — still queued behind \(holder)")
+-                        self.noteUITimeout(method: method)
+-                        replyOnce((nil, .serverError(
+-                            "\(method) has NOT run yet: it is queued behind \(holder), which is stuck and can't be " +
+-                            "cancelled. It will still execute once that finishes — do not send it again. " +
+-                            "Wait, and watch logs{text:\"\(method)\"} for '⏱ ✓ \(method)'. If the stuck call is against " +
+-                            "an app that left the screen, activate_app it or wait for it to fail on its own."
+-                        )))
+-                        return
+-                    }
+-                    Self.logBuffer.append("⏱ TIMEOUT \(method) (>\(Int(budget))s) — still running in background")
+-                    if isUIMethod { self.noteUITimeout(method: method) }
+-                    replyOnce((nil, .serverError(
+-                        "\(method) exceeded \(Int(budget))s and may still be running on the device. " +
+-                        "Do NOT blindly retry — the action may have already succeeded. Call logs{text:\"\(method)\"} (an ordinary RPC on the non-UI lane, works even while UI calls are wedged) and look for '⏱ ✓ \(method)'. If UI calls keep timing out, reset rebuilds the accessibility connection."
+-                    )))
++                // Refuse queued actions now, allow the acknowledgement to leave.
++                self.halted.set(true)
++                AuthManager.shared.revokeAll()
++                reply(["stopping": .bool(true)], nil)
++                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
++                    self.server?.stop()
++                    self.keepRunning = false
+                 }
++                return
+             }
+-        }
+-        srv.onLogsRequest = {
+-            let logs = Self.logBuffer.dumpRedacted()
+-            let timing = Self.logBuffer.timingSummary()
+-            return logs + "\n\n=== Timing summary (ms) ===\n" + timing
+-        }
+-        // Route the server's internal lifecycle messages into the persisted log.
+-        srv.onLog = { Self.logBuffer.append($0) }
+-        // Persisted-log endpoints (crash recovery — survive process restarts).
+-        srv.onLogFilesRequest = { Self.logBuffer.listLogFiles() }
+-        srv.onLogHistoryRequest = { Self.logBuffer.readLogFile(date: $0) }
+-        // Live video: shared encoder grabs the current screen via XCUIScreen.
+-        // Pipe VideoBroadcaster's internal events into the shared log buffer
+-        // so `GET /logs` shows encoder start/stop/failure alongside RPC calls.
+-        VideoBroadcaster.onLog = { msg in Self.logBuffer.append(msg) }
+-        // Cut click-to-reflect latency: when a UI-mutating RPC completes,
+-        // capture + encode a fresh frame instead of waiting for the next
+-        // 1/fps tick (a full 500 ms at 2 fps).
+-        srv.onRPCUIChanged = { VideoBroadcaster.shared.nudgeFrame() }
+-        srv.onVideoStream = { [weak self] connection, fps, qualityRaw, verbose in
+-            guard self != nil else { connection.cancel(); return }
+-            // Verbose logging is global to the shared broadcaster (all clients
+-            // share one encoder); last connection wins — good enough for debug.
+-            VideoBroadcaster.verbose = verbose
+-            let quality = VideoBroadcaster.Quality(rawValue: qualityRaw) ?? .auto
+-            // XCUIScreen.main.screenshot() is a private XCTest API that must run
+-            // on the main thread — hop over there synchronously from whatever
+-            // queue the broadcaster ticks on.
+-            VideoBroadcaster.shared.configure(fps: fps, quality: quality) {
+-                let grab: () -> VideoBroadcaster.Frame? = { Self.captureFrameAndJPEG() }
+-                if Thread.isMainThread { return grab() }
+-                if let frame = Self.offMainFrame() { return frame }
+-                var frame: VideoBroadcaster.Frame?
+-                DispatchQueue.main.sync { frame = grab() }
+-                return frame
+-            }
+-            let streamer = VideoStreamer(connection: connection)
+-            self?.videoStreamersLock.lock()
+-            self?.videoStreamers.insert(streamer)
+-            self?.videoStreamersLock.unlock()
+-            Self.logBuffer.append("🎥 video stream client connected (fps \(fps))")
+-            streamer.start(onStop: { [weak self, weak streamer] in
+-                Self.logBuffer.append("🎥 video stream client disconnected")
+-                guard let streamer = streamer else { return }
+-                self?.videoStreamersLock.lock()
+-                self?.videoStreamers.remove(streamer)
+-                self?.videoStreamersLock.unlock()
+-            })
+-        }
+-    }
+-
+-    // MARK: - Config RPC
+-
+-    /// Read (no params) or update basic settings.
+-    /// Params: {allow_remote_access?: bool, listen_port?: int}
+-    /// Returns current effective config. Changing settings restarts the server.
+-    /// `config` runs on the concurrent non-UI lane; two at once would race on
+-    /// the settings below.
+-    private let configLock = NSLock()
+-
+-    private func handleConfig(_ params: [String: JSONValue]?) -> ([String: JSONValue]?, JSONRPCError?) {
+-        configLock.lock()
+-        defer { configLock.unlock() }
+-        return applyConfig(params)
+-    }
+-
+-    private func applyConfig(_ params: [String: JSONValue]?) -> ([String: JSONValue]?, JSONRPCError?) {
+-        // Validate everything before changing anything: a request refused
+-        // half-way must not leave some settings applied and others not.
+-        let remoteTarget = params?["allow_remote_access"]?.boolValue ?? remoteAccessEnabled
+-        if params?["nearby_discovery"]?.boolValue == true && !nearbyEnabled {
+-            // Switching it ON widens who can reach the device, so it is
+-            // accepted only from a caller on this device — the iCTRL app or a
+-            // computer over USB — like the toggle on the device's notification.
+-            guard remoteTarget else {
+-                return (nil, JSONRPCError(code: -32602, message: "nearby_discovery needs allow_remote_access:true", data: nil))
+-            }
+-            guard params?[JSONRPCServer.peerSourceParam]?.stringValue == PeerSource.local.rawValue else {
+-                return (nil, JSONRPCError(code: -32602,
+-                                          message: "nearby_discovery can be switched on only from this device: the iCTRL app, a computer over USB, or the iCTRL notification",
+-                                          data: nil))
+-            }
+-        }
+-        if let newName = params?["device_name"]?.stringValue,
+-           newName.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count > NearbyIdentity.maxNameBytes {
+-            return (nil, JSONRPCError(code: -32602,
+-                                      message: "device_name must be at most \(NearbyIdentity.maxNameBytes) bytes of UTF-8",
+-                                      data: nil))
+-        }
+-        if let portValue = params?["listen_port"]?.intValue, !(1...65535).contains(portValue) {
+-            return (nil, JSONRPCError(code: -32602, message: "listen_port must be 1..65535", data: nil))
+-        }
+-
+-        var restartNeeded = false
+-        var newPort = UInt16(server?.port ?? 8200)
+-        var clearedSessions = 0
+-        var revokedSession: String?
+-
+-        // Revoke a specific session by id.
+-        if let sid = params?["revoke_session_id"]?.stringValue {
+-            let existed = AuthManager.shared.activeSessions.contains { $0.id == sid }
+-            AuthManager.shared.revokeSession(id: sid)
+-            revokedSession = existed ? sid : nil
+-            Self.logBuffer.append(existed ? "🧹 Revoked session \(sid)" : "⚠️ revoke_session_id not found")
+-        }
+-
+-        // Clear all authorized sessions (revoke every token) if requested.
+-        if params?["clear_sessions"]?.boolValue == true {
+-            clearedSessions = AuthManager.shared.activeSessions.count
+-            AuthManager.shared.revokeAll()
+-            Self.logBuffer.append("🧹 Cleared all authorized sessions (\(clearedSessions))")
+-        }
+-
+-        // Stop the whole service (ends the test / stops listening). Scheduled AFTER
+-        // this response is sent so the client still gets an acknowledgement. Tokens
+-        // persist, so a later relaunch doesn't require re-authorization.
+-        if params?["stop_server"]?.boolValue == true {
+-            Self.logBuffer.append("🛑 Stop requested via config — shutting down after reply")
+-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+-                guard let self = self else { return }
+-                Self.logBuffer.append("🛑 Stopping server and ending test (config stop_server)")
+-                self.server?.onStateChange = nil
+-                self.server?.stop()
+-                self.keepRunning = false   // break the run loop → test ends cleanly
++            if method == "device_info" && p.isEmpty {
++                reply(["local_profile": .string("ipad-lab-v1"), "ready": .bool(true)], nil)
++                return
+             }
+-            return ([
+-                "message": .string("Server is shutting down. It will stop listening in ~1s. Re-launch the iCTRL runner to start it again (your token is preserved — no re-auth needed)."),
+-                "stopping": .bool(true),
+-            ], nil)
+-        }
+-
+-        if let remote = params?["allow_remote_access"]?.boolValue {
+-            if remote != remoteAccessEnabled {
+-                remoteAccessEnabled = remote
+-                Self.persistedRemoteAccess = remote
+-                if !remote {             // nearby needs remote access
+-                    nearbyEnabled = false
+-                    Self.persistedNearby = false
++            let deadline = ProcessInfo.processInfo.systemUptime + 5.0
++            DispatchQueue.main.async {
++                guard !self.halted.get(), ProcessInfo.processInfo.systemUptime < deadline else {
++                    reply(nil, .invalidRequest)
++                    return
+                 }
+-                restartNeeded = true
+-            }
+-        }
+-
+-        // Nearby discovery (switching it on was checked above; off: anyone).
+-        var nearbyChange: Bool?
+-        if let nearby = params?["nearby_discovery"]?.boolValue, nearby != nearbyEnabled {
+-            nearbyChange = nearby            // validated above
+-        }
+-
+-        // Name advertised to nearby clients; "" restores the default.
+-        if let newName = params?["device_name"]?.stringValue,
+-           let applied = NearbyIdentity.setName(newName) {     // length checked above
+-            Self.logBuffer.append("📡 Nearby name set to \"\(applied)\"")
+-            server?.refreshNearbyName()
+-        }
+-
+-        if let portValue = params?["listen_port"]?.intValue {    // range checked above
+-            if UInt16(portValue) != newPort {
+-                newPort = UInt16(portValue)
+-                UserDefaults.standard.set(portValue, forKey: "serverPort")
+-                restartNeeded = true
+-            }
+-        }
+-
+-        if let on = nearbyChange {
+-            nearbyEnabled = on
+-            Self.persistedNearby = on
+-            if on { nearbyPermissionRequested = false }
+-            Self.logBuffer.append(on ? "📡 Nearby discovery enabled via config" : "📴 Nearby discovery disabled via config")
+-            if !restartNeeded {
+-                if on { server?.startNearby() } else { server?.stopNearby() }
+-                let port = UInt16(server?.port ?? 8200)
+-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+-                    guard let self = self else { return }
+-                    self.postStatusNotification(detail: self.addressLines(port: port))
++                self.failedAction.set(false)
++                var result: LabResult = (nil, .invalidRequest)
++                let exception = ObjCException.catching {
++                    result = self.labAction(method, p)
+                 }
+-            }
+-        }
+-
+-        if restartNeeded {
+-            // After the reply: stopping the listener now would also close the
+-            // connection this reply has yet to go out on.
+-            let port = newPort
+-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+-                guard let self = self else { return }
+-                self.server?.onStateChange = nil
+-                self.server?.stop()
+-                let newServer = JSONRPCServer(port: port, localOnly: !self.remoteAccessEnabled)
+-                self.wireNewServer(newServer)
+-                do {
+-                    try newServer.start()
+-                    if self.remoteAccessEnabled && self.nearbyEnabled { newServer.startNearby() }
+-                    Self.logBuffer.append("⚙️ Config applied, server restarted on port \(port)")
+-                    let detail = self.remoteAccessEnabled ? self.addressLines(port: port) : L10n.t(.localOnlyBody)
+-                    self.postStatusNotification(detail: detail)
+-                } catch {
+-                    Self.logBuffer.append("🔴 Config restart failed: \(error)")
++                guard exception == nil, !self.failedAction.get() else {
++                    self.target = nil
++                    reply(nil, .serverError("XCTest could not verify the operation."))
++                    return
+                 }
++                reply(result.0, result.1)
+             }
+         }
++    }
+ 
+-        let address = remoteAccessEnabled ? getDeviceAddress() : "127.0.0.1"
+-        let sessions = AuthManager.shared.activeSessions
+-        let iso = ISO8601DateFormatter()
+-
+-        // The session id IS the token id (first 4 bytes of SHA256(K)) — a public
+-        // lookup handle, safe to list. The 32-byte key itself never leaves the
+-        // device after pairing, so there is nothing here to mask.
+-        let sessionList: [JSONValue] = sessions.map { s in
+-            .object([
+-                "session_id": .string(s.id),
+-                "client_name": .string(s.clientName),
+-                "tok": .string(s.id),
+-                "granted_at": .string(iso.string(from: s.grantedAt)),
+-                "last_active_at": .string(iso.string(from: s.lastActiveAt)),
+-                "expires_at": .string(iso.string(from: s.expiresAt)),
+-                "last_address": s.lastAddress.map(JSONValue.string) ?? .null,
+-                "last_via": s.lastVia.map(JSONValue.string) ?? .null,
+-            ])
+-        }
+-
+-        var result: [String: JSONValue] = [
+-            "allow_remote_access": .bool(remoteAccessEnabled),
+-            "listen_port": .int(Int(newPort)),
+-            "address": .string("\(address):\(newPort)"),
+-            "lan_addresses": .array(allReachableAddresses().map {
+-                .object(["label": .string($0.label), "address": .string($0.address)])
+-            }),
+-            "ipv4_interfaces": .array(Self.activeIPv4Interfaces().map {
+-                .object(["name": .string($0.name), "address": .string($0.address)])
+-            }),
+-            "restarted": .bool(restartNeeded),
+-            "device_name": .string(UIDevice.current.name),
+-            "nearby": .object([
+-                "enabled": .bool(nearbyEnabled),
+-                "advertising": .bool(server?.isNearbyAdvertising ?? false),
+-                "status": .string(nearbyEnabled ? (server?.nearbyStatus ?? .off).rawValue : "off"),
+-                "local_network": .string(Self.localNetworkAccess),
+-                "interface": NearbyAdvertiser.linkState().json,
+-                "name": .string(NearbyIdentity.name),
+-                "device_id": .string(NearbyIdentity.deviceID),
+-                "port": .int(Int(server?.nearbyPort ?? newPort + 1)),
+-            ]),
+-            "active_sessions": .int(sessions.count),
+-            "sessions": .array(sessionList),
+-            "cleared_sessions": .int(clearedSessions),
+-        ]
+-        if let revoked = revokedSession {
+-            result["revoked_session_id"] = .string(revoked)
+-        }
+-
+-        // Per-action timing stats (ms).
+-        let timing: [JSONValue] = Self.logBuffer.timingStats().map { s in
+-            .object([
+-                "method": .string(s["method"] as? String ?? ""),
+-                "count": .int(s["count"] as? Int ?? 0),
+-                "avg_ms": .int(s["avg_ms"] as? Int ?? 0),
+-                "min_ms": .int(s["min_ms"] as? Int ?? 0),
+-                "max_ms": .int(s["max_ms"] as? Int ?? 0),
+-            ])
+-        }
+-        result["timing"] = .array(timing)
+-
+-        return (result, nil)
++    private func labAction(_ method: String, _ p: [String: JSONValue]) -> LabResult {
++        let rejected: LabResult = (nil, .invalidRequest)
++        let previous = target
++        target = nil                   // even a failed attempt consumes a reference
++        let selected: Target
++        switch method {
++        case "find_element":
++            guard p.count == 3, p["element_type"] == .string("button"),
++                  let id = p["element_id"]?.stringValue,
++                  ["touchlab.alpha", "touchlab.beta", "touchlab.gamma"].contains(id),
++                  let bundle = p["bundle_id"]?.stringValue,
++                  bundle.utf8.count <= 255, !bundle.lowercased().hasPrefix("com.apple."),
++                  bundle.range(of: "^[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+$", options: .regularExpression) != nil
++            else { return rejected }
++            selected = Target(bundle: bundle, identifier: id)
++        case "tap":
++            guard let item = previous, p == ["ref": .string(item.ref)] else { return rejected }
++            selected = item
++        default:
++            return rejected
++        }
++
++        let front = ForegroundApp.frontmostPID()
++        guard front > 0, !LockStateMonitor.shared().isLocked else { return rejected }
++        let app = XCUIApplication(bundleIdentifier: selected.bundle)
++        guard app.state == .runningForeground else { return rejected }
++        let reported = ForegroundApp.processID(forBundleID: selected.bundle)
++        guard reported == 0 || reported == front else { return rejected }
++        let matches = app.buttons.matching(identifier: selected.identifier)
++        guard matches.count == 1 else { return rejected }
++        let button = matches.element(boundBy: 0)
++        guard button.identifier == selected.identifier,
++              button.isEnabled, button.isHittable,
++              !ForegroundApp.hasSystemAlert(), !LockStateMonitor.shared().isLocked,
++              app.state == .runningForeground, ForegroundApp.frontmostPID() == front,
++              ProcessInfo.processInfo.systemUptime < selected.expires,
++              !failedAction.get(), !halted.get() else { return rejected }
++        if method == "find_element" {
++            target = selected
++            return (["ref": .string(selected.ref), "match_count": .int(1)], nil)
++        }
++        button.tap()
++        return (["tapped": .bool(true)], nil) // Client must also verify the UI event.
+     }
+ 
+     private func wireNewServer(_ newServer: JSONRPCServer) {
+@@ -1986,24 +1463,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+         center.removeDeliveredNotifications(withIdentifiers: [Self.remoteFailedNotifID])
+     }
+ 
+-    private func enableRemoteAccess() {
+-        guard !remoteAccessEnabled else { return }
+-        server?.onStateChange = nil
+-        server?.stop()
+-        remoteAccessEnabled = true
+-        Self.persistedRemoteAccess = true  // remember for next launch
+-
+-        let newServer = JSONRPCServer(port: 8200, localOnly: false)
+-        wireNewServer(newServer)
+-
+-        do {
+-            try newServer.start()
+-            announceRemoteReady(address: getDeviceAddress())
+-        } catch {
+-            Self.logBuffer.append("🔴 Failed to enable remote access: \(error)")
+-        }
+-    }
+-
+     /// Decide how to announce remote access based on the network type:
+     /// - Wi-Fi / wired → the address is LAN-reachable, so self-check it (which also
+     ///   raises the Local Network permission prompt if needed) and post
+diff --git a/project.yml b/project.yml
+index 3e3665c56baf5b5eac2bd9b80ca7af2e096b7e3b..3b4a7d505da1b39dfa0d9acfc0ab8f44b85f84fb 100644
+--- a/project.yml
++++ b/project.yml
+@@ -1,3 +1,4 @@
++# Modified for the local iPad TouchLab prototype, 2026-12-20.
+ name: iCTRL
+ options:
+   bundleIdPrefix: com.openminis
+@@ -20,19 +21,7 @@ targets:
+     type: application
+     platform: iOS
+     sources:
+-      - path: iCTRLApp
+-      - path: iCTRLKit
+-      # Shared with the runner: one string table for both processes, so a phrase
+-      # the user sees in a notification matches the one in the app.
+-      - path: iCTRLUITests/Localized.swift
+-
+-    dependencies:
+-      # idevice (MIT) — the lockdown/RSD/image-mounter client that does the
+-      # actual DDI mount. Fetched by Scripts/fetch-idevice.sh rather than
+-      # committed: the upstream xcframework is a 215MB release asset and is not
+-      # in the repo tree, so SPM cannot resolve it by URL.
+-      - framework: Frameworks/IDevice.xcframework
+-        embed: false
++      - path: TouchLabHost
+     settings:
+       base:
+         PRODUCT_BUNDLE_IDENTIFIER: "$(ICTRL_BUNDLE_PREFIX).ictrl"
+@@ -40,18 +29,9 @@ targets:
+         MARKETING_VERSION: "1.0.0"
+         CURRENT_PROJECT_VERSION: 1
+         CODE_SIGN_STYLE: Automatic
+-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+-        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
+         INFOPLIST_KEY_UILaunchScreen_Generation: YES
+-        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+-        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "iCTRL reaches this device's debug service through LocalDevVPN to mount the Developer Disk Image, and serves the automation API on your network."
+-        # LSApplicationQueriesSchemes can't be expressed as an INFOPLIST_KEY_
+-        # setting — Xcode only maps an allowlist of keys and drops this one
+-        # silently — so it lives in a real plist that gets merged in. Without it
+-        # iOS denies UIApplication.open() for these schemes with no error, which
+-        # would break the Start button and the StikDebug shortcut.
+-        INFOPLIST_FILE: iCTRLApp/Info.plist
++        TARGETED_DEVICE_FAMILY: "2"
+ 
+   iCTRLUITests:
+     type: bundle.ui-testing
+@@ -59,21 +39,6 @@ targets:
+     sources:
+       - path: iCTRLUITests
+       - path: iCTRLKit
+-      # The operating manual, bundled so GET /skill can serve it at runtime.
+-      - path: SKILL.md
+-        buildPhase: resources
+-      # The reference client, served at GET /skill/examples/python so a caller
+-      # can download a working v1-envelope implementation straight off the
+-      # device instead of writing the crypto itself.
+-      - path: Scripts/ictrl_rpc.py
+-        buildPhase: resources
+-      # Static aarch64-musl CLI, served at GET /skill/examples/cli. Built for
+-      # the Minis sandbox (Alpine arm64), whose minirootfs has no python3 — the
+-      # reference client there would cost an `apk add` before the first call.
+-      - path: cli/ictrl
+-        buildPhase: resources
+-      - path: cli/ictrl.sh
+-        buildPhase: resources
+     dependencies:
+       - target: iCTRL
+     settings:
+@@ -82,11 +47,7 @@ targets:
+         GENERATE_INFOPLIST_FILE: YES
+         CODE_SIGN_STYLE: Automatic
+         SWIFT_OBJC_BRIDGING_HEADER: iCTRLUITests/XCTestPrivate-Bridging-Header.h
+-        # The server runs in THIS (runner) process, so the runner is the app that
+-        # needs Local Network access. Declared here so the permission prompt has a
+-        # rationale (raised via a LAN touch only when on Wi-Fi and remote is
+-        # unreachable — skipped on cellular).
+-        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "iCTRL needs local network access to serve the automation API on your LAN."
++        TARGETED_DEVICE_FAMILY: "2"
+         TEST_HOST: ""
+     postBuildScripts:
+       - name: "Strip unnecessary XCTest frameworks"

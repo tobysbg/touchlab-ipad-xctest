@@ -1,0 +1,55 @@
+name: Build TouchLab
+on:
+  workflow_dispatch:
+    inputs:
+      recipient:
+        description: Single-use public age recipient for package delivery
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  packages:
+    if: github.event.repository.private == false && github.ref == 'refs/heads/main'
+    runs-on: xcode-27
+    timeout-minutes: 18
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_ANALYTICS: '1'
+    steps:
+      - name: Fetch public test sources
+        shell: bash
+        run: |
+          git init -q
+          git fetch -q --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Build SwiftUI client
+        id: client
+        run: bash tools/build-client.sh
+      - name: Install build tools
+        if: success() || failure()
+        run: brew install xcodegen age
+      - name: Build limited XCTest runner
+        if: success() || failure()
+        run: |
+          RUNNER_OUT="$PWD/dist" bash patches/build-runner.sh --build
+          python3 windows/ipa.py dist/TouchLab-Runner.ipa
+      - name: Seal test builds
+        if: success() || failure()
+        env:
+          DESTINATION: ${{ inputs.recipient }}
+        shell: bash
+        run: |
+          [[ "$DESTINATION" =~ ^age1[a-z0-9]{58}$ ]]
+          cd dist
+          test -f TouchLab-unsigned.ipa || test -f TouchLab-Runner.ipa
+          zip -q -X - *.ipa | age -r "$DESTINATION" -o ../packages.age
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: (success() || failure()) && hashFiles('packages.age') != ''
+        with:
+          name: sealed-test-builds
+          path: packages.age
+          if-no-files-found: error
+          retention-days: 1
