@@ -1,9 +1,5 @@
-# TouchLab
+# TouchLab · runner test branch
 
-A small SwiftUI and XCTest experiment for iPad. Three buttons in the foreground test app report their own activation. The client talks only to a local runner on the same device. The client has a German interface. No remote AI service, audio recording or account login is included.
+Experimental XCTest test runner for iPad, based on the pinned OpenMinis/iCTRL tree and Apache 2.0 notices in licenses. Restricts the loopback interface to the built-in calculator and the local test fixture. Requires explicit on-device approval for each test image or action. Only use with non-sensitive data. Stopping cannot retract already delivered input. Screen masks do not guarantee privacy.
 
-Build the SwiftUI client with `bash tools/build-client.sh` on macOS with Xcode 27. Build the restricted runner with XcodeGen and `bash patches/build-runner.sh --build`. The latter fetches a pinned [OpenMinis/iCTRL](https://github.com/OpenMinis/iCTRL/tree/bd053710b614963fe9dfd50862b596ec791bc7f6) checkout and checks the patched tree. See the [Apache license](licenses/iCTRL-LICENSE) and [upstream notices](licenses/iCTRL-NOTICE.md). Changes include the restricted RPC interface, loopback listener, session handling, a minimal test host and the test bundle identifier.
-
-The manual workflow uses a standard hosted runner on public repositories only. It accepts a temporary public age recipient. Never supply a private key. Both packages require local signing. Use only on a test device under your supervision. XCTest and private framework behavior can change between OS versions.
-
-A client-only compatibility build for the existing runner is also available on main. The commit subject must be exactly `TouchLab client build <public age recipient>`. Normal commits do not run the job. No Apple signing identity is used.
+The SwiftUI three-button client on main uses the previous RPC profile and is incompatible with this test branch. This build checks the runner only. It never signs into a user account. Profile, consent behavior, stop and screen privacy need independent device testing before use.

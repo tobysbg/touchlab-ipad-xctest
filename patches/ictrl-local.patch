@@ -382,7 +382,7 @@ index 1ed68e3c20c1db39ff84b92d71a80f1dd9688abc..84147b0685e9e941b0a34d3e11252a36
 +}
 \ No newline at end of file
 diff --git a/iCTRLKit/JSONRPCServer.swift b/iCTRLKit/JSONRPCServer.swift
-index b2084742bdfe27850435d1bcafa59abe076f927f..a19bc7a3bd3b73459302a5a0439f63f158cfbabe 100644
+index b2084742bdfe27850435d1bcafa59abe076f927f..90d4a460ec8eaf032cc871b4175abbada9837271 100644
 --- a/iCTRLKit/JSONRPCServer.swift
 +++ b/iCTRLKit/JSONRPCServer.swift
 @@ -1,3 +1,4 @@
@@ -390,6 +390,15 @@ index b2084742bdfe27850435d1bcafa59abe076f927f..a19bc7a3bd3b73459302a5a0439f63f1
  import CryptoKit
  import Foundation
  import Network
+@@ -30,7 +31,7 @@ class JSONRPCServer {
+     private let queue = DispatchQueue(label: "com.openminis.ictrl.server")
+     private(set) var isRunning = false
+ 
+-    var onRPCRequest: ((String, [String: JSONValue]?, @escaping ([String: JSONValue]?, JSONRPCError?) -> Void) -> Void)?
++    var onRPCRequest: ((String, String, [String: JSONValue]?, @escaping ([String: JSONValue]?, JSONRPCError?) -> Void) -> Void)?
+     var onStateChange: ((Bool) -> Void)?
+     /// Hand off an authorized connection to the video streamer (host owns the
+     /// frame grabber + VideoStreamer). The server stops managing this connection
 @@ -58,12 +59,11 @@ class JSONRPCServer {
  
      private func log(_ message: String) {
@@ -471,7 +480,7 @@ index b2084742bdfe27850435d1bcafa59abe076f927f..a19bc7a3bd3b73459302a5a0439f63f1
 -            // else about the device stay behind authentication (device_info).
              let info: [String: Any] = [
 -                "device_id": NearbyIdentity.deviceID,
-+                "local_profile": "ipad-lab-v1",
++                "local_profile": "ipad-lab-v2",
                  "protocol_version": RPCMethodRegistry.protocolVersion,
                  "server_version": RPCMethodRegistry.serverVersion,
              ]
@@ -655,12 +664,12 @@ index b2084742bdfe27850435d1bcafa59abe076f927f..a19bc7a3bd3b73459302a5a0439f63f1
 -                              + "Single use, expires in \(issued.expiresIn)s."),
 -            ]
 -            sendSealed(connection, seal: seal, json: Self.resultJSON(rpcRequest.id, result))
-+        guard ["device_info", "find_element", "tap", "config"].contains(rpcRequest.method) else {
++        guard ["device_info", "lab_screen", "lab_touch", "lab_swipe", "lab_text", "config"].contains(rpcRequest.method) else {
 +            sendSealed(connection, seal: seal, json: Self.errorJSON(rpcRequest.id, .invalidRequest))
              return
          }
  
-@@ -1076,16 +944,7 @@ class JSONRPCServer {
+@@ -1076,17 +944,8 @@ class JSONRPCServer {
          }
  
          let method = rpcRequest.method
@@ -674,10 +683,12 @@ index b2084742bdfe27850435d1bcafa59abe076f927f..a19bc7a3bd3b73459302a5a0439f63f1
 -            p[Self.peerSourceParam] = .string(Self.peer(of: connection)?.via ?? PeerSource.other.rawValue)
 -            params = p
 -        }
+-        handler(method, params) { [weak self] result, error in
 +        let params = rpcRequest.params
-         handler(method, params) { [weak self] result, error in
++        handler(opened.tokId, method, params) { [weak self] result, error in
              let json = error.map { Self.errorJSON(rpcRequest.id, $0) }
                  ?? Self.resultJSON(rpcRequest.id, result ?? [:])
+             self?.sendSealed(connection, seal: seal, json: json)
 @@ -1173,15 +1032,7 @@ class JSONRPCServer {
      /// address it knows. The id is random per installation and is already
      /// advertised to nearby devices.
@@ -798,15 +809,17 @@ index e78aa6f638aa2533a79614ff21acc4d92708fb3b..54f1c1055758286adfb35c1a8e20282f
      /// Full, unredacted dump — used by the authenticated in-app "Copy Logs" action.
      func dump() -> String {
 diff --git a/iCTRLUITests/iCTRLUITests.swift b/iCTRLUITests/iCTRLUITests.swift
-index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36377cd99c 100644
+index ee283060120036529456a08fc6581d78e4f34c19..103593d2f92ad11af0348fdd62ad21179fa202e4 100644
 --- a/iCTRLUITests/iCTRLUITests.swift
 +++ b/iCTRLUITests/iCTRLUITests.swift
-@@ -1,3 +1,4 @@
+@@ -1,4 +1,6 @@
 +// Modified for the local iPad TouchLab prototype, 2026-12-20.
  import XCTest
++import CryptoKit
  import UserNotifications
  import UIKit
-@@ -6,7 +7,6 @@ import Network
+ import Network
+@@ -6,7 +8,6 @@ import Network
  final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
      private var server: JSONRPCServer?
      private var app: XCUIApplication!
@@ -814,7 +827,7 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
      private var pendingAuthCompletions: [String: (Bool) -> Void] = [:]
      /// Notification id of the pairing request awaiting an answer (at most one).
      private var currentAuthRequestID: String?
-@@ -321,7 +321,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+@@ -321,7 +322,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
      /// Swallow XCTest failure reports so a slow/hung interaction can't tear the
      /// test (and the server) down. (WebDriverAgent overrides the same path.)
      override func record(_ issue: XCTIssue) {
@@ -823,7 +836,7 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
          // Intentionally NOT calling super — do not propagate the failure.
      }
  
-@@ -358,9 +358,10 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+@@ -358,9 +359,10 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
          // Record WHY the test is ending — this is the main place a silent exit
          // shows up (XCTest tears the test down → server stops).
          Self.logBuffer.append("🚪 tearDownWithError — test ending, stopping server. keepRunning=\(keepRunning)")
@@ -835,7 +848,7 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
      }
  
      func testStartServer() throws {
-@@ -398,62 +399,16 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+@@ -398,62 +400,16 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
          // is after unlock in practice).
          let lockedAtStart = LockStateMonitor.shared().isLocked
          Self.logBuffer.append("🔐 startup lock state: \(lockedAtStart ? "LOCKED" : "unlocked")")
@@ -900,7 +913,7 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
          } catch {
              Self.logBuffer.append("🔴 Failed to start server: \(error)")
              sendNotification(
-@@ -464,32 +419,10 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+@@ -464,32 +420,10 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
  
          keepRunning = true
          wireServerStateChange()
@@ -933,7 +946,7 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
          handlePendingCallbackIfAny()
  
          // Background the runner now that the server is listening.
-@@ -626,14 +559,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+@@ -626,14 +560,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
  
      // MARK: - URL Scheme Callback
  
@@ -949,7 +962,7 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
      private var isDrainingURLs = false
  
      private func handlePendingCallbackIfAny() {
-@@ -647,10 +573,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+@@ -647,10 +574,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
      }
  
      private func handleOneURL(_ url: URL) {
@@ -960,7 +973,7 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
          let host = url.host?.lowercased()
  
          // ictrl://stop — ask to stop the server.
-@@ -664,110 +586,8 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+@@ -664,110 +587,8 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
              Self.logBuffer.append("🔗 ictrl://stop — asking for confirmation on the device")
              sendNotification(title: L10n.t(.stopConfirmTitle), body: L10n.t(.stopConfirmBody),
                               category: Self.stopConfirmCategoryID, identifier: Self.stopConfirmNotifID)
@@ -1072,7 +1085,7 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
      }
  
      // MARK: - Notifications Setup
-@@ -795,11 +615,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+@@ -795,11 +616,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
          )
  
          // Register server-ready category with actions
@@ -1084,7 +1097,7 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
          let stopServerAction = UNNotificationAction(
              identifier: Self.stopServerActionID,
              title: L10n.t(.stopServer),
-@@ -807,7 +622,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+@@ -807,7 +623,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
          )
          let serverReadyCategory = UNNotificationCategory(
              identifier: Self.serverReadyCategoryID,
@@ -1093,7 +1106,30 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
              intentIdentifiers: [],
              options: []
          )
-@@ -907,40 +722,13 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+@@ -867,7 +683,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+             options: []
+         )
+ 
+-        center.setNotificationCategories([authCategory, serverReadyCategory, serverRemoteCategory,
++        center.setNotificationCategories([Self.actionCategory, authCategory, serverReadyCategory, serverRemoteCategory,
+                                           serverNearbyCategory, serverStoppedCategory, stopConfirmCategory])
+ 
+         // Whatever a previous run left in Notification Centre is stale: pairing
+@@ -896,6 +712,13 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+         let actionID = response.actionIdentifier
+         let requestID = response.notification.request.identifier
+ 
++        if requestID.hasPrefix("tl-op-") && actionID != Self.stopServerActionID {
++            let yes = actionID == "TL_ONCE" && response.notification.request.content.categoryIdentifier == Self.actionCategory.identifier
++            DispatchQueue.main.async { self.resolve(requestID, yes) }
++            completionHandler()
++            return
++        }
++
+         // Handle "Copy Logs"
+         if actionID == Self.copyLogsActionID {
+             // The same redaction as the log files: the clipboard leaves the
+@@ -907,40 +730,14 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
              return
          }
  
@@ -1132,6 +1168,7 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
 -            Self.logBuffer.append("🌐 Remote access enabled via notification")
 -            enableRemoteAccess()
 +            halted.set(true)
++            DispatchQueue.main.async { self.cancelPrompt() }
 +            AuthManager.shared.revokeAll()
 +            DispatchQueue.main.async { [weak self] in
 +                self?.server?.stop()
@@ -1140,12 +1177,93 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
              completionHandler()
              return
          }
-@@ -1194,420 +982,109 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+@@ -965,8 +762,7 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+             Self.logBuffer.append("❌ \(kind) denied")
+             authCompletion?(false)
+         case UNNotificationDefaultActionIdentifier:
+-            Self.logBuffer.append("✅ \(kind) approved (tap)")
+-            authCompletion?(true)
++            authCompletion?(false)
+         case UNNotificationDismissActionIdentifier:
+             Self.logBuffer.append("❌ \(kind) denied (dismiss)")
+             authCompletion?(false)
+@@ -1194,420 +990,243 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
          return extendedTimeoutMethods.contains(method) ? extendedRpcTimeout : rpcTimeout
      }
  
 -    /// Wire RPC dispatch + public logs onto a server instance.
--    private func configureServerCallbacks(_ srv: JSONRPCServer) {
++    // TouchLab has no dispatch path into the general automation engine.
++    private let halted = Atomic(false)
++    private let failedAction = Atomic(false)
++    // Private TouchLab v2. Inserted inside iCTRLUITests by assemble.py.
++    // All prompt / frame state belongs to the main queue. Network stop is atomic.
++    private typealias Answer = ([String: JSONValue]?, JSONRPCError?) -> Void
++    private struct Frame {
++        let owner: String
++        let bundle: String
++        let pid: pid_t
++        let bounds: CGRect
++        let hash: Data
++        let id = UUID().uuidString
++        let expiry = ProcessInfo.processInfo.systemUptime + 90
++    }
++    private struct Request {
++        let id = "tl-op-" + UUID().uuidString
++        let owner: String
++        let bundle: String
++        let method: String
++        let values: [String: JSONValue]
++        let previous: Frame?
++        let expires: TimeInterval
++        let reply: Answer
++    }
++    private var frame: Frame?
++    private var pending: Request?
++    private var performing = false
++    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
++    private static let actionCategory = UNNotificationCategory(
++        identifier: "TL_OPERATION",
++        actions: [
++            UNNotificationAction(identifier: "TL_ONCE", title: "Einmal erlauben", options: [.authenticationRequired]),
++            UNNotificationAction(identifier: "TL_DENY", title: "Ablehnen", options: [.destructive]),
++            UNNotificationAction(identifier: "STOP_SERVER", title: "Stopp", options: [.destructive])
++        ], intentIdentifiers: [], options: [.customDismissAction])
++    private static let calculator = "com.apple.calculator"
++
++    private func allowed(_ bundle: String) -> Bool {
++        bundle == Self.calculator || (bundle.utf8.count <= 100 &&
++            bundle.range(of: #"^local\.touchlab\.ipad(?:[.-]?[A-Za-z0-9]{1,32})?\z"#, options: .regularExpression) != nil)
++    }
++    private func valid(_ owner: String) -> Bool {
++        !halted.get() && AuthManager.shared.activeSessions.contains { $0.id == owner }
++    }
++    private func location(_ p: [String:JSONValue], _ prefix: String = "") -> CGPoint? {
++        guard let x = p[prefix+"x"]?.doubleValue, let y = p[prefix+"y"]?.doubleValue,
++              x.isFinite, y.isFinite, x >= 0.08, x <= 0.92, y >= 0.20, y <= 0.88 else { return nil }
++        return CGPoint(x: x, y: y)
++    }
++    private func describe(_ method: String, _ p: [String:JSONValue], _ bundle: String) -> String? {
++        func percent(_ point: CGPoint) -> String {
++            "\(Int(point.x * 100)) % rechts, \(Int(point.y * 100)) % unten"
++        }
++        switch method {
++        case "lab_screen" where p.count == 1:
++            return "Sichtbares Fenster als Bild an den gekoppelten Client senden? Nur bei unkritischem Inhalt erlauben."
++        case "lab_touch" where p.count == 4:
++            guard let point = location(p) else { return nil }
++            return "Eine Taste antippen bei " + percent(point) + "?"
++        case "lab_swipe" where p.count == 6:
++            guard let a = location(p), let b = location(p,"end_"), abs(a.x-b.x)+abs(a.y-b.y) >= 0.05 else { return nil }
++            return "Wischen von " + percent(a) + " nach " + percent(b) + "?"
++        case "lab_text" where p.count == 3 && bundle != Self.calculator:
++            guard let text = p["text"]?.stringValue, (1...80).contains(text.count),
++                  text.range(of: #"^[a-zA-Z0-9ÄÖÜäöüß .,!?\-]+\z"#, options: .regularExpression) != nil else { return nil }
++            return "Ins Testfeld schreiben? „\(text)“"
++        default: return nil
++        }
++    }
++
+     private func configureServerCallbacks(_ srv: JSONRPCServer) {
 -        // Advertising can start late (awdl0 appears once Wi-Fi is on), so the
 -        // status notification follows the advertiser rather than the toggle.
 -        srv.onNearbyStateChange = { [weak self, weak srv] status in
@@ -1158,7 +1276,18 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
 -                    // it starts clears it again if that was something else.
 -                    self.setLocalNetworkAccess("denied")
 -                    self.requestLocalNetworkForNearby()
--                }
++        srv.onRPCRequest = { [weak self] owner, method, values, reply in
++            guard let self = self, self.valid(owner) else { reply(nil,.invalidRequest); return }
++            let p = values ?? [:]
++            if method == "config", p == ["stop_server": .bool(true)] {
++                self.halted.set(true)
++                AuthManager.shared.revokeAll()
++                reply(["stopping": .bool(true)],nil)
++                DispatchQueue.main.async { self.cancelPrompt() }
++                DispatchQueue.main.asyncAfter(deadline: .now()+0.6) {
++                    self.server?.stop()
++                    self.keepRunning = false
+                 }
 -                // Advertising at all proves the permission.
 -                if status == .advertising { self.setLocalNetworkAccess("granted") }
 -            }
@@ -1166,18 +1295,9 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
 -        srv.onRPCRequest = { [weak self] method, params, completion in
 -            guard let self = self else {
 -                completion(nil, .internalError)
--                return
--            }
-+    // TouchLab has no dispatch path into the general automation engine.
-+    private let halted = Atomic(false)
-+    private let failedAction = Atomic(false)
-+    private struct Target {
-+        let bundle: String
-+        let identifier: String
-+        let ref = UUID().uuidString
-+        let expires = ProcessInfo.processInfo.systemUptime + 5.0
-+    }
- 
+                 return
+             }
+-
 -            // Run the work on the serial RPC queue with a watchdog timeout so a
 -            // hung call reports back to the client instead of stalling forever.
 -            let done = DispatchSemaphore(value: 0)
@@ -1191,9 +1311,7 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
 -                replyLock.unlock()
 -                if first { completion(result.0, result.1) }
 -            }
-+    private var target: Target?     // accessed only on main
-+    private typealias LabResult = ([String: JSONValue]?, JSONRPCError?)
- 
+-
 -            // Non-UI methods take their own lane so diagnosis and recovery stay
 -            // available while the serial UI queue is wedged.
 -            let isUIMethod = !Self.nonUIMethods.contains(method)
@@ -1213,10 +1331,8 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
 -            if isUIMethod, let tripped = self.uiBreakerMessage() {
 -                Self.logBuffer.append("⛔️ \(method) rejected — UI channel unhealthy")
 -                completion(nil, .serverError(tripped))
-+    private func configureServerCallbacks(_ srv: JSONRPCServer) {
-+        srv.onRPCRequest = { [weak self] method, values, reply in
-+            guard let self = self, !self.halted.get() else {
-+                reply(nil, .invalidRequest)
++            if method == "device_info", p.isEmpty {
++                reply(["local_profile": .string("ipad-lab-v2"),"ready": .bool(true)],nil)
                  return
              }
 -
@@ -1271,12 +1387,7 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
 -                    DispatchQueue.main.sync(execute: work)
 -                } else {
 -                    work()
-+            let p = values ?? [:]
-+            if method == "config" {
-+                guard p == ["stop_server": .bool(true)] else {
-+                    reply(nil, .invalidRequest)
-+                    return
-                 }
+-                }
 -
 -                let ms = (ProcessInfo.processInfo.systemUptime - start) * 1000
 -                Self.logBuffer.recordTiming(method: method, ms: ms, ok: result.1 == nil, quiet: quiet)
@@ -1312,16 +1423,18 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
 -                        "\(method) exceeded \(Int(budget))s and may still be running on the device. " +
 -                        "Do NOT blindly retry — the action may have already succeeded. Call logs{text:\"\(method)\"} (an ordinary RPC on the non-UI lane, works even while UI calls are wedged) and look for '⏱ ✓ \(method)'. If UI calls keep timing out, reset rebuilds the accessibility connection."
 -                    )))
-+                // Refuse queued actions now, allow the acknowledgement to leave.
-+                self.halted.set(true)
-+                AuthManager.shared.revokeAll()
-+                reply(["stopping": .bool(true)], nil)
-+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-+                    self.server?.stop()
-+                    self.keepRunning = false
++            let deadline = self.now + 40
++            DispatchQueue.main.async {
++                guard self.pending == nil, !self.performing, self.valid(owner), self.now < deadline,
++                      let bundle = p["bundle_id"]?.stringValue, self.allowed(bundle),
++                      let description = self.describe(method,p,bundle) else { reply(nil,.invalidRequest); return }
++                let old = self.frame
++                self.frame = nil
++                if method != "lab_screen" {
++                    guard let f = old, f.owner == owner, f.bundle == bundle, f.expiry > self.now,
++                          p["frame_id"] == .string(f.id) else { reply(nil,.invalidRequest); return }
                  }
-+                return
-             }
+-            }
 -        }
 -        srv.onLogsRequest = {
 -            let logs = Self.logBuffer.dumpRedacted()
@@ -1446,10 +1559,7 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
 -                self.server?.onStateChange = nil
 -                self.server?.stop()
 -                self.keepRunning = false   // break the run loop → test ends cleanly
-+            if method == "device_info" && p.isEmpty {
-+                reply(["local_profile": .string("ipad-lab-v1"), "ready": .bool(true)], nil)
-+                return
-             }
+-            }
 -            return ([
 -                "message": .string("Server is shutting down. It will stop listening in ~1s. Re-launch the iCTRL runner to start it again (your token is preserved — no re-auth needed)."),
 -                "stopping": .bool(true),
@@ -1463,11 +1573,17 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
 -                if !remote {             // nearby needs remote access
 -                    nearbyEnabled = false
 -                    Self.persistedNearby = false
-+            let deadline = ProcessInfo.processInfo.systemUptime + 5.0
-+            DispatchQueue.main.async {
-+                guard !self.halted.get(), ProcessInfo.processInfo.systemUptime < deadline else {
-+                    reply(nil, .invalidRequest)
-+                    return
++                let request = Request(owner: owner, bundle: bundle, method: method, values: p,
++                                      previous: method == "lab_screen" ? nil : old, expires: deadline, reply: reply)
++                self.pending = request
++                let content = UNMutableNotificationContent()
++                content.title = bundle == Self.calculator ? "TouchLab · Rechner" : "TouchLab · Testfenster"
++                content.body = description
++                content.sound = .default
++                content.categoryIdentifier = Self.actionCategory.identifier
++                let id = request.id
++                UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id,content: content,trigger: nil)) { error in
++                    if error != nil { DispatchQueue.main.async { self.resolve(id,false) } }
                  }
 -                restartNeeded = true
 -            }
@@ -1491,9 +1607,11 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
 -                newPort = UInt16(portValue)
 -                UserDefaults.standard.set(portValue, forKey: "serverPort")
 -                restartNeeded = true
--            }
--        }
--
++                DispatchQueue.main.asyncAfter(deadline: .now()+40) { [weak self] in self?.resolve(id,false) }
+             }
+         }
++    }
+ 
 -        if let on = nearbyChange {
 -            nearbyEnabled = on
 -            Self.persistedNearby = on
@@ -1505,12 +1623,30 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
 -                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
 -                    guard let self = self else { return }
 -                    self.postStatusNotification(detail: self.addressLines(port: port))
-+                self.failedAction.set(false)
-+                var result: LabResult = (nil, .invalidRequest)
-+                let exception = ObjCException.catching {
-+                    result = self.labAction(method, p)
-                 }
--            }
+-                }
++    private func cancelPrompt() {
++        frame = nil
++        if let id = pending?.id { resolve(id,false) }
++    }
++    private func resolve(_ id: String, _ allow: Bool) {
++        guard let req = pending, req.id == id else { return }
++        pending = nil
++        let center = UNUserNotificationCenter.current()
++        center.removeDeliveredNotifications(withIdentifiers: [id])
++        center.removePendingNotificationRequests(withIdentifiers: [id])
++        guard allow, valid(req.owner), now < req.expires else { req.reply(nil,.invalidRequest); return }
++        performing = true
++        // Allow the iPad notification sheet to close before consulting XCTest.
++        DispatchQueue.main.asyncAfter(deadline: .now()+0.7) {
++            defer { self.performing = false }
++            self.failedAction.set(false)
++            var answer: [String:JSONValue]?
++            let exception = ObjCException.catching { answer = self.act(req) }
++            guard exception == nil, !self.failedAction.get(), self.valid(req.owner), let result = answer else {
++                self.frame = nil
++                req.reply(nil,.invalidRequest)
++                return
+             }
 -        }
 -
 -        if restartNeeded {
@@ -1531,16 +1667,95 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
 -                    self.postStatusNotification(detail: detail)
 -                } catch {
 -                    Self.logBuffer.append("🔴 Config restart failed: \(error)")
-+                guard exception == nil, !self.failedAction.get() else {
-+                    self.target = nil
-+                    reply(nil, .serverError("XCTest could not verify the operation."))
-+                    return
++            req.reply(result,nil)
++        }
++    }
++
++    // Private TouchLab v2. Compiled inside iCTRLUITests after the v1 patch.
++    private func act(_ req: Request) -> [String:JSONValue]? {
++        guard valid(req.owner), now < req.expires, !LockStateMonitor.shared().isLocked,
++              !ForegroundApp.hasSystemAlert() else { return nil }
++        let pid = ForegroundApp.frontmostPID()
++        guard pid > 0, ForegroundApp.processID(forBundleID: req.bundle) == pid else { return nil }
++        let app = XCUIApplication(bundleIdentifier: req.bundle)
++        let windows = app.windows
++        guard app.state == .runningForeground, windows.count == 1 else { return nil }
++        let window = windows.element(boundBy: 0)
++        let box = window.frame
++        let native = UIScreen.main.bounds.size
++        guard box.origin == .zero, box.width > 0, box.height > 0,
++              box.size == native || (box.width == native.height && box.height == native.width) else { return nil }
++        func safe() -> Bool {
++            guard app.state == .runningForeground, windows.count == 1, window.frame == box,
++                  !ForegroundApp.hasSystemAlert(), !LockStateMonitor.shared().isLocked,
++                  ForegroundApp.frontmostPID() == pid, ForegroundApp.processID(forBundleID: req.bundle) == pid,
++                  !failedAction.get(), now < req.expires, valid(req.owner) else { return false }
++            if let f = req.previous { return f.expiry > now && f.pid == pid && f.bounds == box }
++            return true
++        }
++        guard safe() else { return nil }
++        // Render only the selected app's window. Hide the status/notification area
++        // and lower system strip. Never write screenshots or attach them to a test.
++        let shot = window.screenshot().image
++        guard shot.size.width > 0, shot.size.height > 0,
++              abs(shot.size.width / shot.size.height - box.width / box.height) < 0.001 else { return nil }
++        let format = UIGraphicsImageRendererFormat()
++        format.scale = 1
++        format.opaque = true
++        let rendered = UIGraphicsImageRenderer(size: box.size, format: format).image { context in
++            let ctx = context.cgContext
++            ctx.setFillColor(UIColor.black.cgColor)
++            ctx.fill(box)
++            ctx.clip(to: CGRect(x: 0, y: box.height*0.2, width: box.width, height: box.height*0.68))
++            shot.draw(in: box)
++        }
++        guard let jpeg = rendered.jpegData(compressionQuality: 0.76), jpeg.count <= 900_000,
++              let pixels = rendered.cgImage, safe() else { return nil }
++        let signature = Data(SHA256.hash(data: jpeg))
++        if req.method == "lab_screen" {
++            let f = Frame(owner: req.owner, bundle: req.bundle, pid: pid, bounds: box, hash: signature)
++            frame = f
++            return ["jpeg": .string(jpeg.base64EncodedString()), "width": .int(pixels.width),
++                    "height": .int(pixels.height), "frame_id": .string(f.id)]
++        }
++        guard let previous = req.previous, previous.hash == signature else { return nil }
++        let p = req.values
++        if req.method == "lab_text" {
++            guard req.bundle != Self.calculator, let text = p["text"]?.stringValue else { return nil }
++            let fields = window.textFields.matching(identifier: "touchlab.input")
++                .matching(NSPredicate(format: "hasKeyboardFocus == true"))
++            let field = fields.element(boundBy: 0)
++            guard fields.count == 1, field.identifier == "touchlab.input", field.isHittable,
++                  field.isEnabled, safe(), !halted.get() else { return nil }
++            field.typeText(text)
++            return ["typed": .bool(true)]
++        }
++        guard let start = location(p) else { return nil }
++        if req.method == "lab_swipe" {
++            guard let end = location(p,"end_") else { return nil }
++            let a = window.coordinate(withNormalizedOffset: CGVector(dx: start.x,dy: start.y))
++            let b = window.coordinate(withNormalizedOffset: CGVector(dx: end.x,dy: end.y))
++            guard safe(), !halted.get() else { return nil }
++            a.press(forDuration: 0.08, thenDragTo: b)
++            return ["swiped": .bool(true)]
++        }
++        guard req.method == "lab_touch" else { return nil }
++        let point = CGPoint(x: box.width*start.x, y: box.height*start.y)
++        let keys: Set<String> = ["0","1","2","3","4","5","6","7","8","9","+","-","−","×","÷","=",
++            "Addieren","Subtrahieren","Multiplizieren","Dividieren","Ist gleich","Plus","Minus",
++            "Add","Subtract","Multiply","Divide","Equals"]
++        let lab: Set<String> = ["touchlab.alpha","touchlab.beta","touchlab.gamma","touchlab.input"]
++        var choices: [XCUIElement] = []
++        let types: [XCUIElement.ElementType] = req.bundle == Self.calculator ? [.key,.button] : [.button,.textField]
++        for type in types {
++            for item in window.descendants(matching: type).allElementsBoundByIndex {
++                guard item.frame.contains(point), box.contains(item.frame) else { continue }
++                if req.bundle == Self.calculator ? keys.contains(item.label) : lab.contains(item.identifier) {
++                    choices.append(item)
                  }
-+                reply(result.0, result.1)
              }
          }
-+    }
- 
+-
 -        let address = remoteAccessEnabled ? getDeviceAddress() : "127.0.0.1"
 -        let sessions = AuthManager.shared.activeSessions
 -        let iso = ISO8601DateFormatter()
@@ -1604,53 +1819,18 @@ index ee283060120036529456a08fc6581d78e4f34c19..f396c1b1908c11ee3c9c9dd664864d36
 -        result["timing"] = .array(timing)
 -
 -        return (result, nil)
-+    private func labAction(_ method: String, _ p: [String: JSONValue]) -> LabResult {
-+        let rejected: LabResult = (nil, .invalidRequest)
-+        let previous = target
-+        target = nil                   // even a failed attempt consumes a reference
-+        let selected: Target
-+        switch method {
-+        case "find_element":
-+            guard p.count == 3, p["element_type"] == .string("button"),
-+                  let id = p["element_id"]?.stringValue,
-+                  ["touchlab.alpha", "touchlab.beta", "touchlab.gamma"].contains(id),
-+                  let bundle = p["bundle_id"]?.stringValue,
-+                  bundle.utf8.count <= 255, !bundle.lowercased().hasPrefix("com.apple."),
-+                  bundle.range(of: "^[A-Za-z0-9-]+([.][A-Za-z0-9-]+)+$", options: .regularExpression) != nil
-+            else { return rejected }
-+            selected = Target(bundle: bundle, identifier: id)
-+        case "tap":
-+            guard let item = previous, p == ["ref": .string(item.ref)] else { return rejected }
-+            selected = item
-+        default:
-+            return rejected
-+        }
-+
-+        let front = ForegroundApp.frontmostPID()
-+        guard front > 0, !LockStateMonitor.shared().isLocked else { return rejected }
-+        let app = XCUIApplication(bundleIdentifier: selected.bundle)
-+        guard app.state == .runningForeground else { return rejected }
-+        let reported = ForegroundApp.processID(forBundleID: selected.bundle)
-+        guard reported == 0 || reported == front else { return rejected }
-+        let matches = app.buttons.matching(identifier: selected.identifier)
-+        guard matches.count == 1 else { return rejected }
-+        let button = matches.element(boundBy: 0)
-+        guard button.identifier == selected.identifier,
-+              button.isEnabled, button.isHittable,
-+              !ForegroundApp.hasSystemAlert(), !LockStateMonitor.shared().isLocked,
-+              app.state == .runningForeground, ForegroundApp.frontmostPID() == front,
-+              ProcessInfo.processInfo.systemUptime < selected.expires,
-+              !failedAction.get(), !halted.get() else { return rejected }
-+        if method == "find_element" {
-+            target = selected
-+            return (["ref": .string(selected.ref), "match_count": .int(1)], nil)
-+        }
++        guard choices.count == 1, let button = choices.first else { return nil }
++        let expected = (button.label, button.identifier, button.frame)
++        guard req.bundle == Self.calculator ? keys.contains(expected.0) : lab.contains(expected.1),
++              expected.2.contains(point), button.isEnabled, button.isHittable,
++              safe(), expected.0 == button.label, expected.1 == button.identifier,
++              expected.2 == button.frame, !failedAction.get(), !halted.get() else { return nil }
 +        button.tap()
-+        return (["tapped": .bool(true)], nil) // Client must also verify the UI event.
++        return ["tapped": .bool(true)]
      }
  
      private func wireNewServer(_ newServer: JSONRPCServer) {
-@@ -1986,24 +1463,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
+@@ -1986,24 +1605,6 @@ final class iCTRLUITests: XCTestCase, UNUserNotificationCenterDelegate {
          center.removeDeliveredNotifications(withIdentifiers: [Self.remoteFailedNotifID])
      }
  
