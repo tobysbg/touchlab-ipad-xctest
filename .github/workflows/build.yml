@@ -1,7 +1,7 @@
 name: Build TouchLab
 on:
   push:
-    branches: [main]
+    branches: [screen-proof]
   workflow_dispatch:
     inputs:
       recipient:
@@ -13,7 +13,7 @@ permissions:
 jobs:
   packages:
     if: >-
-      github.event.repository.private == false && github.ref == 'refs/heads/main' &&
+      github.event.repository.private == false && github.ref == 'refs/heads/screen-proof' &&
       (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'TouchLab client build age1'))
     runs-on: xcode-27
     timeout-minutes: 18
@@ -32,14 +32,6 @@ jobs:
       - name: Build SwiftUI client
         id: client
         run: bash tools/build-client.sh
-      - name: Install build tools
-        if: github.event_name == 'workflow_dispatch' && (success() || failure())
-        run: brew install xcodegen age
-      - name: Build limited XCTest runner
-        if: github.event_name == 'workflow_dispatch' && (success() || failure())
-        run: |
-          RUNNER_OUT="$PWD/dist" bash patches/build-runner.sh --build
-          python3 windows/ipa.py dist/TouchLab-Runner.ipa
       - name: Seal test builds
         if: success() || failure()
         env:
@@ -47,10 +39,10 @@ jobs:
           BUILD_MESSAGE: ${{ github.event.head_commit.message }}
         shell: bash
         run: |
+          brew install age
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             DESTINATION="${BUILD_MESSAGE#TouchLab client build }"
             DESTINATION="$(printf '%s' "$DESTINATION" | tr -d '\r\n')"
-            brew install age
           fi
           [[ "$DESTINATION" =~ ^age1[a-z0-9]{58}$ ]]
           cd dist

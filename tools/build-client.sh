@@ -17,7 +17,7 @@ import pathlib, plistlib, sys
 app=pathlib.Path(sys.argv[1])
 info=dict(CFBundleName="TouchLab", CFBundleDisplayName="TouchLab", CFBundleExecutable="TouchLab",
           CFBundlePackageType="APPL", CFBundleIdentifier="local.touchlab.ipad",
-          CFBundleShortVersionString="0.2", CFBundleVersion="2", CFBundleDevelopmentRegion="de",
+          CFBundleShortVersionString="0.21", CFBundleVersion="21", CFBundleDevelopmentRegion="de",
           CFBundleInfoDictionaryVersion="6.0", MinimumOSVersion="17.0", LSRequiresIPhoneOS=True,
           CFBundleSupportedPlatforms=["iPhoneOS"], UIDeviceFamily=[2], UILaunchScreen={},
           UIApplicationSceneManifest={"UIApplicationSupportsMultipleScenes":False},

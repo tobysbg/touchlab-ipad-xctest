@@ -1,5 +1,5 @@
 // Modified for TouchLab from OpenMinis/iCTRL bd053710 (Apache-2.0).
-// Only three UI controls in the foreground test app are targets.
+// Private v2 edit. Separate profile, per-request consent on the target device.
 import CryptoKit
 import Foundation
 
@@ -24,7 +24,7 @@ private final class LocalOnly: NSObject, URLSessionTaskDelegate {
 }
 
 @MainActor
-final class RunnerClient {
+final class RunnerClient: LabRPC {
     enum Failure: LocalizedError, Equatable {
         /// Nothing answers on the port: the runner isn't running.
         case notRunning
@@ -53,7 +53,7 @@ final class RunnerClient {
 
     /// What the runner shows in its approval prompt and client list.
     static let clientName = "TouchLab"
-    private static let keychainAccount = "lab-v1"
+    private static let keychainAccount = "lab-v2"
 
     private struct Record: Codable {
         var key: String   // hex, 32 bytes
@@ -98,7 +98,7 @@ final class RunnerClient {
         let (data, response) = try await session.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let info = try JSONSerialization.jsonObject(with: data) as? [String:Any],
-              info["local_profile"] as? String == "ipad-lab-v1" else {
+              info["local_profile"] as? String == "ipad-lab-v2" else {
             throw Failure.server("Profile")
         }
     }
@@ -151,28 +151,33 @@ final class RunnerClient {
     func verify() async throws {
         try await checkProfile()
         let info = try await call("device_info", timeout: 3)
-        guard info["local_profile"] as? String == "ipad-lab-v1",
+        guard info["local_profile"] as? String == "ipad-lab-v2",
               info["ready"] as? Bool == true else { throw Failure.server("Profile") }
     }
 
-    func press(_ target: Target, beforeTap: () throws -> Void) async throws {
-        guard let bundle = Bundle.main.bundleIdentifier else { throw Failure.server("Bundle") }
-        let match = try await call("find_element", ["element_id": target.id,
-                                    "element_type":"button", "bundle_id":bundle], timeout: 5)
-        guard let ref = match["ref"] as? String, !ref.isEmpty,
-              (match["match_count"] as? Int ?? 1) == 1 else { throw Failure.server("Target") }
-        try Task.checkCancellation()
-        try beforeTap()
-        let reply = try await call("tap", ["ref":ref], timeout: 5)
-        guard reply["tapped"] as? Bool == true else { throw Failure.server("Tap") }
+    private var ended = false
+
+    func invoke(_ method: String, _ parameters: [String:Any]) async throws -> [String:Any] {
+        guard !ended, ["lab_screen","lab_touch","lab_swipe","lab_text"].contains(method)
+        else { throw Failure.server("Unsupported method") }
+        let result = try await call(method, parameters, timeout: 55)
+        guard !ended else { throw CancellationError() }
+        return result
     }
 
-    func shutdown() async throws {
-        defer { forget() }
-        _ = try await call("config", ["stop_server":true], timeout: 3)
+    func revoke() {
+        guard !ended else { return }
+        ended = true
+        session.invalidateAndCancel()
+        // Shutdown uses a new URL session, independent from waiting HTTP requests.
+        let stop = URLSession(configuration: .ephemeral, delegate: LocalOnly(), delegateQueue: nil)
+        Task { @MainActor in
+            defer { stop.finishTasksAndInvalidate(); self.forget() }
+            _ = try? await self.call("config", ["stop_server":true], timeout: 3, transport:stop)
+        }
     }
 
-    private func call(_ method: String, _ params: [String: Any] = [:], timeout: TimeInterval = 15) async throws -> [String: Any] {
+    private func call(_ method: String, _ params: [String: Any] = [:], timeout: TimeInterval = 15, transport: URLSession? = nil) async throws -> [String: Any] {
         guard let record, let key = Data(hexString: record.key), let tok4 = Data(hexString: record.tok),
               let nonce = SecureEnvelope.randomBytes(16) else { throw Failure.notPaired }
 
@@ -187,7 +192,7 @@ final class RunnerClient {
         let (status, body) = try await post("/rpc", json: [
             "v": 1, "tok": record.tok, "ts": Int(ts), "nonce": nonce.hexString,
             "ct": ct.base64EncodedString(), "tag": tag.hexString,
-        ], timeout: timeout)
+        ], timeout: timeout, transport:transport)
 
         if status == 401 {
             // Revoked from elsewhere, expired, or the runner was reinstalled:
@@ -217,7 +222,7 @@ final class RunnerClient {
 
     // MARK: - HTTP
 
-    private func post(_ path: String, json: [String: Any], timeout: TimeInterval) async throws -> (Int, [String: Any]) {
+    private func post(_ path: String, json: [String: Any], timeout: TimeInterval, transport: URLSession? = nil) async throws -> (Int, [String: Any]) {
         try Task.checkCancellation()
         var request = URLRequest(url: base.appendingPathComponent(String(path.dropFirst())))
         request.httpMethod = "POST"
@@ -225,7 +230,8 @@ final class RunnerClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: json)
         do {
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await (transport ?? session).data(for: request)
+            guard data.count <= 2_000_000 else { throw Failure.server("Response too large") }
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
             return (status, body)
