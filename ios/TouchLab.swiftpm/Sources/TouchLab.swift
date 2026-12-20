@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import CryptoKit
 
 @MainActor protocol LabRPC: AnyObject {
     func invoke(_ method: String, _ parameters: [String:Any]) async throws -> [String:Any]
@@ -14,6 +15,8 @@ import UIKit
     @Published private(set) var code = ""
     @Published private(set) var counts = [0,0,0]
     @Published private(set) var stage = ""
+    @Published private(set) var marker = "touchlab.idle"
+    @Published private(set) var timings = ""
     private var acceptingHit = false
     private var connection: RunnerClient?
     private var task: Task<Void,Never>?
@@ -38,6 +41,11 @@ import UIKit
             defer { if generation == key { code = ""; busy = false; stage = "" } }
             do {
                 try check(key)
+                if link.isPaired {
+                    do { try await link.verify() }
+                    catch RunnerClient.Failure.keyRejected { link.forget() }
+                    try check(key)
+                }
                 if !link.isPaired {
                     try await link.pair { fingerprint in
                         self.code = fingerprint
@@ -78,6 +86,7 @@ import UIKit
                            "process":"Vordergrundprozess nicht bestätigt.",
                            "windows":"Genau ein sichtbares Fenster erforderlich.",
                            "bounds":"Bitte TouchLab im Vollbild öffnen.",
+                           "marker":"Prüfmarke fehlt im Testfenster.",
                            "recheck":"Fenster oder Vordergrund hat sich geändert.",
                            "screenshot":"Fensterbild oder Seitenverhältnis ungültig.",
                            "jpeg":"Bild zu groß oder Fenster nicht mehr gültig.",
@@ -89,9 +98,28 @@ import UIKit
         }
     }
 
+    private func operation(_ link: RunnerClient, _ key: UUID, _ method: String,
+                           _ target: String, _ arguments: [String:Any]) async throws -> [String:Any] {
+        try check(key)
+        guard verified, let owner = link.sessionID else { throw Failure.missing }
+        let nonce = UUID().uuidString
+        let digest = SHA256.hash(data: Data((owner+"|"+nonce+"|"+target).utf8))
+        marker = "touchlab.local." + Data(digest).base64EncodedString()
+        var fields = arguments
+        fields["fixture"] = nonce
+        fields["fixture_target"] = target
+        // Let SwiftUI publish this one-operation identifier before XCTest checks it.
+        try await Task.sleep(for:.milliseconds(110))
+        try check(key)
+        let result = try await link.invoke(method,fields)
+        try check(key)
+        marker = "touchlab.idle"
+        return result
+    }
+
     private func image(_ link: RunnerClient, _ key: UUID, _ bundle: String, _ size: CGSize) async throws -> (String,UIImage) {
         try check(key)
-        let data = try await link.invoke("lab_screen", ["bundle_id":bundle])
+        let data = try await operation(link,key,"lab_screen","picture", ["bundle_id":bundle])
         try check(key)
         try checkResult(data)
         guard let id = data["frame_id"] as? String, UUID(uuidString:id) != nil,
@@ -107,14 +135,17 @@ import UIKit
         guard !busy, verified, let link = connection, let bundle = Bundle.main.bundleIdentifier,
               bounds.width > 0, bounds.height > 0 else { return }
         let key = generation
-        busy = true; photo = nil
+        busy = true; photo = nil; timings = ""
         stage = target == nil ? "Bild" : "1/3 · Bild"
-        status = "Nur die passende iCTRL-Mitteilung gedrückt halten und einmal erlauben. Die drei großen Felder nicht berühren."
+        status = "Lokaler Test läuft. Die drei Felder bitte frei lassen."
         task = Task {
-            defer { if generation == key { busy = false; acceptingHit = false; stage = "" } }
+            defer { if generation == key { busy = false; acceptingHit = false; stage = ""; marker = "touchlab.idle" } }
             do {
-                try await Task.sleep(for:.milliseconds(350))
+                let start = ProcessInfo.processInfo.systemUptime
+                func elapsed() -> Int { Int((ProcessInfo.processInfo.systemUptime - start)*1000) }
+                try await Task.sleep(for:.milliseconds(160))
                 let (id,preview) = try await image(link,key,bundle,bounds.size)
+                let first = elapsed()
                 if let target, let box {
                     guard bounds.contains(box), !box.isEmpty else { throw Failure.changed }
                     let before = counts
@@ -124,7 +155,7 @@ import UIKit
                     try check(key)
                     stage = "2/3 · Tipp"
                     acceptingHit = true
-                    let reply = try await link.invoke("lab_touch", ["bundle_id":bundle,"frame_id":id,
+                    let reply = try await operation(link,key,"lab_touch",["alpha","beta","gamma"][target], ["bundle_id":bundle,"frame_id":id,
                                                         "x":Double(x),"y":Double(y)])
                     try check(key)
                     try checkResult(reply)
@@ -133,12 +164,15 @@ import UIKit
                     var expected = before
                     expected[target] += 1
                     guard counts == expected else { throw Failure.missing }
+                    let tapped = elapsed()
                     stage = "3/3 · Folgebild"
                     let (next,after) = try await image(link,key,bundle,bounds.size)
                     guard next != id, counts == expected else { throw Failure.changed }
+                    timings = "Bild \(first) · Tipp \(tapped-first) · Folgebild \(elapsed()-tapped) ms"
                     photo = after
                     status = "Tastendruck und neues Testbild bestätigt."
                 } else {
+                    timings = "Bild \(first) ms"
                     photo = preview
                     status = "Lokales Testbild empfangen. Keine Übertragung ins Netz."
                 }
@@ -166,6 +200,8 @@ import UIKit
 
     func stop() {
         generation = UUID()
+        marker = "touchlab.idle"
+        timings = ""
         stage = ""
         acceptingHit = false
         task?.cancel()
@@ -196,6 +232,7 @@ private struct Regions: PreferenceKey {
                 VStack(spacing:16) {
                     HStack {
                         Text(probe.stage.isEmpty ? "TouchLab" : probe.stage).font(.title.bold()).lineLimit(1).minimumScaleFactor(0.6)
+                            .accessibilityIdentifier(probe.marker)
                         Spacer()
                         Button("Stopp",role:.destructive) { probe.stop() }
                             .buttonStyle(.borderedProminent).tint(.red).keyboardShortcut(.cancelAction)
@@ -222,7 +259,7 @@ private struct Regions: PreferenceKey {
                     Picker("Ziel",selection:$selected) {
                         ForEach(names.indices,id:\.self) { i in Text(names[i]).tag(i) }
                     }.pickerStyle(.segmented).disabled(probe.busy)
-                    Text("Oben nur zuschauen. Unten das Ziel wählen und den Test starten. Jede Mitteilung einzeln bestätigen.")
+                    Text("Nur TouchLab. Nach Start laufen Bild, Tipp und Folgebild lokal ohne weitere Rückfragen.")
                         .font(.subheadline).foregroundStyle(.secondary)
                     HStack {
                         if probe.verified {
@@ -233,6 +270,8 @@ private struct Regions: PreferenceKey {
                             }
                         } else { Button("Runner v2 koppeln") { probe.pair() } }
                     }.buttonStyle(.borderedProminent).disabled(probe.busy)
+                    Text(probe.timings).font(.footnote.monospacedDigit())
+                        .lineLimit(1).minimumScaleFactor(0.65).frame(height:20)
                     Button("Letztes Bild ansehen") { showImage = true }
                         .disabled(probe.photo == nil || probe.busy)
                     Spacer()
