@@ -13,10 +13,12 @@ import UIKit
     @Published private(set) var photo: UIImage?
     @Published private(set) var code = ""
     @Published private(set) var counts = [0,0,0]
+    @Published private(set) var stage = ""
+    private var acceptingHit = false
     private var connection: RunnerClient?
     private var task: Task<Void,Never>?
     private var generation = UUID()
-    private enum Failure: Error { case changed, missing }
+    private enum Failure: Error { case changed, missing, remote(String) }
     private func check(_ id: UUID) throws {
         try Task.checkCancellation()
         guard generation == id else { throw Failure.changed }
@@ -25,6 +27,7 @@ import UIKit
     func pair() {
         guard !busy else { return }
         busy = true
+        stage = "Koppeln"
         photo = nil
         let key = UUID()
         generation = key
@@ -32,7 +35,7 @@ import UIKit
         connection = link
         status = "Verbindung prüfen …"
         task = Task {
-            defer { if generation == key { code = ""; busy = false } }
+            defer { if generation == key { code = ""; busy = false; stage = "" } }
             do {
                 try check(key)
                 if !link.isPaired {
@@ -49,18 +52,48 @@ import UIKit
             } catch {
                 if generation == key {
                     verified = false
-                    status = "Keine Freigabe. Runner v2 und Mitteilungszentrale prüfen."
+                    switch error {
+                    case RunnerClient.Failure.pairDenied: status = "Nicht bestätigt. Neue Mitteilung lange drücken, dann Erlauben wählen."
+                    case RunnerClient.Failure.pairUnavailable(let delay, _): status = "Bitte in \(delay) Sekunden wieder koppeln."
+                    case RunnerClient.Failure.keyRejected: status = "Alte Kopplung abgelaufen. Bitte erneut koppeln."
+                    default: status = "Verbindung fehlgeschlagen. Zuerst Runner v2 öffnen."
+                    }
                 }
             }
         }
     }
 
-    func hit(_ i: Int) { counts[i] += 1 }
+    func hit(_ i: Int) {
+        guard acceptingHit else { return }
+        counts[i] += 1
+        acceptingHit = false
+    }
+
+    private func checkResult(_ result: [String:Any]) throws {
+        if let message = result["lab_failure"] as? String {
+            let reasons = ["timeout":"Freigabe nach 40 Sekunden abgelaufen.",
+                           "denied":"Keine ausdrückliche Freigabe erhalten.",
+                           "start":"Systemdialog oder Gerätesperre.",
+                           "foreground":"TouchLab ist nicht im Vordergrund.",
+                           "process":"Vordergrundprozess nicht bestätigt.",
+                           "windows":"Genau ein sichtbares Fenster erforderlich.",
+                           "bounds":"Bitte TouchLab im Vollbild öffnen.",
+                           "recheck":"Fenster oder Vordergrund hat sich geändert.",
+                           "screenshot":"Fensterbild oder Seitenverhältnis ungültig.",
+                           "jpeg":"Bild zu groß oder Fenster nicht mehr gültig.",
+                           "changed":"Bild vor dem Tipp verändert.",
+                           "target":"Kein eindeutiges Testziel gefunden.",
+                           "hittable":"Ziel nicht erreichbar.",
+                           "tap":"XCTest meldete einen Fehler beim Tipp."]
+            throw Failure.remote(reasons[message] ?? "Runner hat die Aktion gestoppt.")
+        }
+    }
 
     private func image(_ link: RunnerClient, _ key: UUID, _ bundle: String, _ size: CGSize) async throws -> (String,UIImage) {
         try check(key)
         let data = try await link.invoke("lab_screen", ["bundle_id":bundle])
         try check(key)
+        try checkResult(data)
         guard let id = data["frame_id"] as? String, UUID(uuidString:id) != nil,
               let w = data["width"] as? Int, let h = data["height"] as? Int,
               w == Int(size.width), h == Int(size.height),
@@ -75,9 +108,10 @@ import UIKit
               bounds.width > 0, bounds.height > 0 else { return }
         let key = generation
         busy = true; photo = nil
-        status = "Lokales Testbild über die iCTRL-Mitteilung bestätigen."
+        stage = target == nil ? "Bild" : "1/3 · Bild"
+        status = "Nur die passende iCTRL-Mitteilung gedrückt halten und einmal erlauben. Die drei großen Felder nicht berühren."
         task = Task {
-            defer { if generation == key { busy = false } }
+            defer { if generation == key { busy = false; acceptingHit = false; stage = "" } }
             do {
                 try await Task.sleep(for:.milliseconds(350))
                 let (id,preview) = try await image(link,key,bundle,bounds.size)
@@ -88,14 +122,18 @@ import UIKit
                     let y = (box.midY - bounds.minY)/bounds.height
                     guard (0.08...0.92).contains(x), (0.2...0.88).contains(y) else { throw Failure.changed }
                     try check(key)
+                    stage = "2/3 · Tipp"
+                    acceptingHit = true
                     let reply = try await link.invoke("lab_touch", ["bundle_id":bundle,"frame_id":id,
                                                         "x":Double(x),"y":Double(y)])
                     try check(key)
+                    try checkResult(reply)
                     guard reply["tapped"] as? Bool == true else { throw Failure.missing }
                     try await Task.sleep(for:.milliseconds(180))
                     var expected = before
                     expected[target] += 1
                     guard counts == expected else { throw Failure.missing }
+                    stage = "3/3 · Folgebild"
                     let (next,after) = try await image(link,key,bundle,bounds.size)
                     guard next != id, counts == expected else { throw Failure.changed }
                     photo = after
@@ -105,12 +143,31 @@ import UIKit
                     status = "Lokales Testbild empfangen. Keine Übertragung ins Netz."
                 }
             } catch {
-                if generation == key { status = "Kein vollständiger Nachweis. Keine automatische Wiederholung." }
+                if generation == key {
+                    let detail: String
+                    switch error {
+                    case Failure.remote(let why): detail = why
+                    case Failure.changed: detail = "Bildmaße, Ziel oder Bildkennung ungültig."
+                    case Failure.missing: detail = "Genau ein Treffer am Ziel konnte nicht bestätigt werden."
+                    case RunnerClient.Failure.keyRejected: verified = false; detail = "Bitte neu koppeln."
+                    case RunnerClient.Failure.notRunning: verified = false; detail = "Runner nicht erreichbar."
+                    default: detail = "Keine gültige Antwort. Freigabe und Verbindung prüfen."
+                    }
+                    status = "Abbruch · " + stage + " · " + detail
+                }
             }
         }
     }
+    func background() {
+        // Pairing grants no image or input. Preserve only a pending human decision.
+        if busy && !verified && !code.isEmpty { return }
+        stop()
+    }
+
     func stop() {
         generation = UUID()
+        stage = ""
+        acceptingHit = false
         task?.cancel()
         connection?.revoke()
         connection = nil; task = nil
@@ -138,7 +195,7 @@ private struct Regions: PreferenceKey {
             GeometryReader { geo in
                 VStack(spacing:16) {
                     HStack {
-                        Text("TouchLab").font(.title.bold())
+                        Text(probe.stage.isEmpty ? "TouchLab" : probe.stage).font(.title.bold()).lineLimit(1).minimumScaleFactor(0.6)
                         Spacer()
                         Button("Stopp",role:.destructive) { probe.stop() }
                             .buttonStyle(.borderedProminent).tint(.red).keyboardShortcut(.cancelAction)
@@ -165,7 +222,7 @@ private struct Regions: PreferenceKey {
                     Picker("Ziel",selection:$selected) {
                         ForEach(names.indices,id:\.self) { i in Text(names[i]).tag(i) }
                     }.pickerStyle(.segmented).disabled(probe.busy)
-                    Text("Gerätetest ohne KI. Ein Ziel wählen und das Bild, den Tipp und das Folgebild einzeln in der iCTRL-Mitteilung bestätigen.")
+                    Text("Oben nur zuschauen. Unten das Ziel wählen und den Test starten. Jede Mitteilung einzeln bestätigen.")
                         .font(.subheadline).foregroundStyle(.secondary)
                     HStack {
                         if probe.verified {
@@ -184,7 +241,7 @@ private struct Regions: PreferenceKey {
                     .onPreferenceChange(Regions.self) { frames = $0 }
                     .onChange(of:geo.size) { _,_ in if probe.busy { probe.stop() } }
             }.ignoresSafeArea()
-            .onChange(of:phase) { _, mode in if mode == .background { showImage = false; probe.stop() } }
+            .onChange(of:phase) { _, mode in if mode == .background { showImage = false; probe.background() } }
             .sheet(isPresented:$showImage) {
                 VStack {
                     Button("Schließen") { showImage = false }
